@@ -36,6 +36,7 @@ public static class AttendanceWorkflowService
         var (dayCode, dayLabel) = AttendanceRosterResolver.ResolveDayCodeAndLabel(targetDateOnly.DayOfWeek);
 
         var classes = await scopedClassesQuery
+            .AsNoTracking()
             .Include(c => c.Teacher)
             .Include(c => c.Schedules)
             .Where(c => c.SemesterId == semesterId)
@@ -53,6 +54,7 @@ public static class AttendanceWorkflowService
         var dayAttendances = classIds.Count == 0
             ? []
             : await context.Attendances
+                .AsNoTracking()
                 .Where(a => classIds.Contains(a.ClassId) && a.Date >= parsedDate && a.Date < nextDate)
                 .ToListAsync(cancellationToken);
 
@@ -90,11 +92,13 @@ public static class AttendanceWorkflowService
     {
         var nextDate = parsedDate.AddDays(1);
         var savedRecords = await context.Attendances
+            .AsNoTracking()
             .Include(a => a.Student)
             .Where(a => a.ClassId == classId && a.Date >= parsedDate && a.Date < nextDate)
             .ToListAsync(cancellationToken);
 
         var dayPenalties = await context.StudentPenalties
+            .AsNoTracking()
             .Include(p => p.PenaltyRule)
             .Where(p => p.ClassId == classId && p.Date >= parsedDate && p.Date < nextDate)
             .OrderByDescending(p => p.Id)

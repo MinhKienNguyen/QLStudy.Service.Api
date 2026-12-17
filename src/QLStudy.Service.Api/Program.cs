@@ -1,7 +1,13 @@
 using System.Diagnostics;
+using System.IO.Compression;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.ResponseCompression;
 using Microsoft.EntityFrameworkCore;
+using QLStudy.Application.Common.Caching;
 using QLStudy.Application.Common.Tenancy;
+using QLStudy.Infrastructure.Caching;
 using QLStudy.Infrastructure.Data;
 using QLStudy.Service.Api.Authentication;
 using QLStudy.Service.Api.Configuration;
@@ -21,6 +27,57 @@ Log.Logger = new LoggerConfiguration()
     .CreateLogger();
 builder.AddTLog(builder.Configuration, _ => { });
 
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddMemoryCache();
+builder.Services.AddSingleton<IAppCacheService, AppCacheService>();
+
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+builder.Services.AddProblemDetails();
+
+builder.Services.AddResponseCompression(options =>
+{
+    options.EnableForHttps = true;
+    options.Providers.Add<BrotliCompressionProvider>();
+    options.Providers.Add<GzipCompressionProvider>();
+    options.MimeTypes = ResponseCompressionDefaults.MimeTypes.Concat(["application/json", "application/problem+json"]);
+});
+
+builder.Services.Configure<BrotliCompressionProviderOptions>(options =>
+{
+    options.Level = CompressionLevel.Fastest;
+});
+
+builder.Services.Configure<GzipCompressionProviderOptions>(options =>
+{
+    options.Level = CompressionLevel.Fastest;
+});
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, token) =>
+    {
+        context.HttpContext.Response.ContentType = "application/json";
+        await context.HttpContext.Response.WriteAsJsonAsync(
+            new { message = "Bạn thao tác đăng nhập quá nhiều lần. Vui lòng thử lại sau 1 phút." },
+            token);
+    };
+
+    options.AddPolicy("auth", httpContext =>
+    {
+        var ipKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            ipKey,
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 12,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
+});
+
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
 builder.Services.AddScoped<ICurrentTenant, CurrentTenant>();
@@ -37,8 +94,10 @@ builder.Services
         _ => { });
 
 builder.Services.AddAuthorization();
+builder.Services.AddSingleton<IAuthorizationPolicyProvider, ScreenPermissionPolicyProvider>();
+builder.Services.AddSingleton<IAuthorizationHandler, ScreenPermissionAuthorizationHandler>();
 
-builder.Services.AddDbContext<QLStudyDbContext>(options =>
+builder.Services.AddDbContextPool<QLStudyDbContext>(options =>
 {
     if (provider.Equals("PostgreSQL", StringComparison.OrdinalIgnoreCase))
     {
@@ -71,6 +130,9 @@ var startupLog = app.Services.GetService<ILogWriter>();
 startupLog?.Information("QLStudy backend started", app.Environment.EnvironmentName, "Program");
 app.Lifetime.ApplicationStopped.Register(Log.CloseAndFlush);
 
+app.UseExceptionHandler();
+app.UseResponseCompression();
+
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
@@ -81,6 +143,7 @@ else
 }
 
 app.UseCors("AllowAngular");
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseMiddleware<TenantMiddleware>();
 
@@ -89,21 +152,12 @@ app.Use(async (context, next) =>
     var logWriter = context.RequestServices.GetService<ILogWriter>();
     var stopwatch = Stopwatch.StartNew();
 
-    try
-    {
-        await next();
-        stopwatch.Stop();
-        var status = context.Response.StatusCode;
-        var msg = $"HTTP {context.Request.Method} {context.Request.Path} responded {status} in {stopwatch.ElapsedMilliseconds}ms";
-        logWriter?.Information(msg, string.Empty, "HttpRequest");
-    }
-    catch (Exception ex)
-    {
-        stopwatch.Stop();
-        var errMsg = $"HTTP {context.Request.Method} {context.Request.Path} failed after {stopwatch.ElapsedMilliseconds}ms";
-        logWriter?.Exception(ex, errMsg, "HttpRequest");
-        throw;
-    }
+    await next();
+    stopwatch.Stop();
+
+    var status = context.Response.StatusCode;
+    var msg = $"HTTP {context.Request.Method} {context.Request.Path} responded {status} in {stopwatch.ElapsedMilliseconds}ms";
+    logWriter?.Information(msg, string.Empty, "HttpRequest");
 });
 
 app.UseAuthorization();
@@ -131,7 +185,10 @@ static void InitializeDatabase(WebApplication app, string provider)
     var excelPath = Path.GetFullPath(Path.Combine(app.Environment.ContentRootPath, "..", "lịch dạy.xlsx"));
     if (!File.Exists(excelPath))
     {
-        logger?.Information($"Skipped startup Excel seed because file was not found: {excelPath}", string.Empty, "Program");
+        logger?.Information(
+            $"Skipped startup Excel seed because file was not found: {excelPath}",
+            string.Empty,
+            "Program");
         return;
     }
 

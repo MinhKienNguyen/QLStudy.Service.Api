@@ -1,14 +1,17 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 using QLStudy.Domain.Services;
 using QLStudy.Infrastructure.Data;
+using QLStudy.Service.Api.Authentication;
 
 namespace QLStudy.API.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
 public class PenaltiesController : BaseApiController
 {
     public PenaltiesController(QLStudyDbContext context)
@@ -25,6 +28,7 @@ public class PenaltiesController : BaseApiController
         decimal Amount,
         string? Note);
 
+    [RequireScreenPermission(ScreenKeys.Penalties, ScreenKeys.Attendance)]
     [HttpGet("rules")]
     public async Task<IActionResult> GetRules()
     {
@@ -40,6 +44,7 @@ public class PenaltiesController : BaseApiController
         }
 
         var rules = await Context.PenaltyRules
+            .AsNoTracking()
             .OrderByDescending(r => r.IsActive)
             .ThenBy(r => r.Name)
             .ToListAsync();
@@ -47,6 +52,8 @@ public class PenaltiesController : BaseApiController
         return Ok(rules);
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Penalties)]
     [HttpPost("rules")]
     public async Task<IActionResult> CreateRule([FromBody] PenaltyRuleDto dto)
     {
@@ -84,6 +91,8 @@ public class PenaltiesController : BaseApiController
         return Ok(rule);
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Penalties)]
     [HttpPut("rules/{id:int}")]
     public async Task<IActionResult> UpdateRule(int id, [FromBody] PenaltyRuleDto dto)
     {
@@ -123,6 +132,8 @@ public class PenaltiesController : BaseApiController
         return Ok(rule);
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Penalties)]
     [HttpDelete("rules/{id:int}")]
     public async Task<IActionResult> DeleteRule(int id)
     {
@@ -154,6 +165,7 @@ public class PenaltiesController : BaseApiController
         return NoContent();
     }
 
+    [RequireScreenPermission(ScreenKeys.Penalties)]
     [HttpGet]
     public async Task<IActionResult> GetPenalties(int? classId, string? date)
     {
@@ -169,9 +181,7 @@ public class PenaltiesController : BaseApiController
         }
 
         var query = Context.StudentPenalties
-            .Include(p => p.Student)
-            .Include(p => p.Class)
-            .Include(p => p.PenaltyRule)
+            .AsNoTracking()
             .AsQueryable();
 
         if (classId.HasValue)
@@ -224,6 +234,7 @@ public class PenaltiesController : BaseApiController
         return Ok(result);
     }
 
+    [RequireScreenPermission(ScreenKeys.Penalties)]
     [HttpPost]
     public async Task<IActionResult> CreatePenalty([FromBody] StudentPenaltyDto dto)
     {
@@ -280,6 +291,7 @@ public class PenaltiesController : BaseApiController
         return Ok(penalty);
     }
 
+    [RequireScreenPermission(ScreenKeys.Penalties)]
     [HttpDelete("{id:int}")]
     public async Task<IActionResult> DeletePenalty(int id)
     {
@@ -305,6 +317,7 @@ public class PenaltiesController : BaseApiController
         return NoContent();
     }
 
+    [RequireScreenPermission(ScreenKeys.Penalties)]
     [HttpGet("summary")]
     public async Task<IActionResult> GetSummary(
         int semesterId,
@@ -324,9 +337,7 @@ public class PenaltiesController : BaseApiController
         }
 
         var query = Context.StudentPenalties
-            .Include(p => p.Student)
-            .Include(p => p.Class)
-            .Include(p => p.PenaltyRule)
+            .AsNoTracking()
             .Where(p => p.Class != null && p.Class.SemesterId == semesterId);
 
         if (user.Role == UserRoles.Teacher)

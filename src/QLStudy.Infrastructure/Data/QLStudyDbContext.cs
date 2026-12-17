@@ -1,4 +1,6 @@
+using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using QLStudy.Application.Common.Tenancy;
 using QLStudy.Domain.Entities;
 
@@ -6,14 +8,23 @@ namespace QLStudy.Infrastructure.Data;
 
 public class QLStudyDbContext : DbContext
 {
-    private readonly ICurrentTenant _currentTenant;
+    private readonly IHttpContextAccessor? _httpContextAccessor;
 
     public QLStudyDbContext(
         DbContextOptions<QLStudyDbContext> options,
-        ICurrentTenant currentTenant)
+        IHttpContextAccessor? httpContextAccessor = null)
         : base(options)
     {
-        _currentTenant = currentTenant;
+        _httpContextAccessor = httpContextAccessor;
+    }
+
+    public int ActiveCenterId
+    {
+        get
+        {
+            var tenant = _httpContextAccessor?.HttpContext?.RequestServices.GetService<ICurrentTenant>();
+            return tenant is { CenterId: > 0 } ? tenant.CenterId : 1;
+        }
     }
 
     public DbSet<Center> Centers => Set<Center>();
@@ -80,24 +91,23 @@ public class QLStudyDbContext : DbContext
         ConfigureTenant<Announcement>(modelBuilder);
         ConfigureTenant<PayOSTransaction>(modelBuilder);
 
-        // Dependent join tables filtered via tenant-scoped principal navigation
         modelBuilder.Entity<StudentClass>()
-            .HasQueryFilter(sc => sc.Student != null && sc.Student.CenterId == _currentTenant.CenterId);
+            .HasQueryFilter(sc => sc.Student != null && sc.Student.CenterId == ActiveCenterId);
         modelBuilder.Entity<StudentReward>()
-            .HasQueryFilter(sr => sr.Student != null && sr.Student.CenterId == _currentTenant.CenterId);
+            .HasQueryFilter(sr => sr.Student != null && sr.Student.CenterId == ActiveCenterId);
         modelBuilder.Entity<UserSubject>()
-            .HasQueryFilter(us => us.User != null && us.User.CenterId == _currentTenant.CenterId);
+            .HasQueryFilter(us => us.User != null && us.User.CenterId == ActiveCenterId);
     }
 
     private void ApplyTenantToNewEntities()
     {
-        var activeCenterId = _currentTenant.CenterId > 0 ? _currentTenant.CenterId : 1;
+        var centerId = ActiveCenterId;
 
         foreach (var entry in ChangeTracker.Entries<ITenantScoped>())
         {
             if (entry.State == EntityState.Added && entry.Entity.CenterId <= 0)
             {
-                entry.Entity.CenterId = activeCenterId;
+                entry.Entity.CenterId = centerId;
             }
         }
     }
@@ -106,7 +116,7 @@ public class QLStudyDbContext : DbContext
         where TEntity : class, ITenantScoped
     {
         modelBuilder.Entity<TEntity>()
-            .HasQueryFilter(entity => entity.CenterId == _currentTenant.CenterId);
+            .HasQueryFilter(entity => entity.CenterId == ActiveCenterId);
 
         modelBuilder.Entity<TEntity>()
             .HasIndex(entity => entity.CenterId);

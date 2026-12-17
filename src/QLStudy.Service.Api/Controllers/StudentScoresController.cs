@@ -1,14 +1,17 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 using QLStudy.Domain.Services;
 using QLStudy.Infrastructure.Data;
+using QLStudy.Service.Api.Authentication;
 
 namespace QLStudy.API.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
 public class StudentScoresController : BaseApiController
 {
     public StudentScoresController(QLStudyDbContext context)
@@ -26,7 +29,7 @@ public class StudentScoresController : BaseApiController
         string? Note);
 
     [HttpGet]
-    public async Task<IActionResult> GetScores(int studentId)
+    public async Task<IActionResult> GetScores(int studentId, CancellationToken cancellationToken)
     {
         var user = await GetCurrentUserAsync();
         if (user == null)
@@ -35,7 +38,7 @@ public class StudentScoresController : BaseApiController
         }
 
         var query = Context.StudentScores
-            .Include(s => s.Class)
+            .AsNoTracking()
             .Where(s => s.StudentId == studentId);
 
         if (user.Role is UserRoles.Student or UserRoles.Parent)
@@ -47,12 +50,13 @@ public class StudentScoresController : BaseApiController
         }
         else if (user.Role == UserRoles.Teacher)
         {
-            var accessibleClassIds = await ScopeClassesForTeacher(Context.Classes, user)
+            var accessibleClassIds = await ScopeClassesForTeacher(Context.Classes.AsNoTracking(), user)
                 .Select(c => c.Id)
-                .ToListAsync();
+                .ToListAsync(cancellationToken);
 
             var sharesClass = await Context.StudentClasses
-                .AnyAsync(sc => sc.StudentId == studentId && accessibleClassIds.Contains(sc.ClassId));
+                .AsNoTracking()
+                .AnyAsync(sc => sc.StudentId == studentId && accessibleClassIds.Contains(sc.ClassId), cancellationToken);
 
             if (!sharesClass)
             {
@@ -70,20 +74,23 @@ public class StudentScoresController : BaseApiController
                 s.Id,
                 s.StudentId,
                 s.ClassId,
-                className = s.Class!.Name,
+                className = s.Class != null ? s.Class.Name : string.Empty,
                 date = s.Date.ToString(AuthConstants.IsoDateFormat),
                 s.TestName,
                 s.Score,
                 s.MaxScore,
                 s.Note
             })
-            .ToListAsync();
+            .ToListAsync(cancellationToken);
 
         return Ok(scores);
     }
 
+    [RequireScreenPermission(ScreenKeys.Students)]
     [HttpPost]
-    public async Task<IActionResult> CreateScore([FromBody] StudentScoreDto dto)
+    public async Task<IActionResult> CreateScore(
+        [FromBody] StudentScoreDto dto,
+        CancellationToken cancellationToken)
     {
         var user = await GetCurrentUserAsync();
         if (user == null)
@@ -91,7 +98,7 @@ public class StudentScoresController : BaseApiController
             return Unauthorized();
         }
 
-        if (!await CanStaffAccessClassAsync(user, dto.ClassId))
+        if (!await CanStaffAccessClassAsync(user, dto.ClassId, cancellationToken))
         {
             return Forbid();
         }
@@ -114,7 +121,8 @@ public class StudentScoresController : BaseApiController
         }
 
         var studentInClass = await Context.StudentClasses
-            .AnyAsync(sc => sc.StudentId == dto.StudentId && sc.ClassId == dto.ClassId);
+            .AsNoTracking()
+            .AnyAsync(sc => sc.StudentId == dto.StudentId && sc.ClassId == dto.ClassId, cancellationToken);
 
         if (!studentInClass)
         {
@@ -134,33 +142,24 @@ public class StudentScoresController : BaseApiController
         };
 
         Context.StudentScores.Add(score);
-        await Context.SaveChangesAsync();
+        await Context.SaveChangesAsync(cancellationToken);
 
         return Ok(score);
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Students)]
     [HttpDelete("{id:int}")]
-    public async Task<IActionResult> DeleteScore(int id)
+    public async Task<IActionResult> DeleteScore(int id, CancellationToken cancellationToken)
     {
-        var user = await GetCurrentUserAsync();
-        if (user == null)
-        {
-            return Unauthorized();
-        }
-
-        if (user.Role != UserRoles.Manager)
-        {
-            return Forbid();
-        }
-
-        var score = await Context.StudentScores.FirstOrDefaultAsync(s => s.Id == id);
+        var score = await Context.StudentScores.FirstOrDefaultAsync(s => s.Id == id, cancellationToken);
         if (score == null)
         {
             return NotFound();
         }
 
         Context.StudentScores.Remove(score);
-        await Context.SaveChangesAsync();
+        await Context.SaveChangesAsync(cancellationToken);
 
         return NoContent();
     }

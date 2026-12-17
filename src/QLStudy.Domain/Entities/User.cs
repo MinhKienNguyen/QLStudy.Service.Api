@@ -20,6 +20,15 @@ public class User : ITenantScoped
     [JsonIgnore]
     public string? Token { get; set; }
 
+    [JsonIgnore]
+    public int TokenVersion { get; set; } = 1;
+
+    [JsonIgnore]
+    public string? RefreshTokenHash { get; set; }
+
+    [JsonIgnore]
+    public DateTime? RefreshTokenExpiresAt { get; set; }
+
     public int? StudentId { get; set; }
 
     [JsonIgnore]

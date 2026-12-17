@@ -40,6 +40,7 @@ public static class DatabaseSchemaBootstrap
         }
 
         EnsureCentersTableAndColumns(context, isPostgres);
+        EnsureUserAuthColumns(context, isPostgres);
         EnsurePaidAtColumn(context, isPostgres);
         EnsureTuitionAdjustmentsTable(context, isPostgres);
         EnsurePenaltyAndScoreTables(context, isPostgres);
@@ -142,6 +143,28 @@ public static class DatabaseSchemaBootstrap
               AND "UiColorMode" = 'dark'
               AND "UiAccentTheme" = 'indigo';
             """);
+    }
+
+    private static void EnsureUserAuthColumns(QLStudyDbContext context, bool isPostgres)
+    {
+        if (isPostgres)
+        {
+            context.Database.ExecuteSqlRaw("""
+                ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "TokenVersion" integer NOT NULL DEFAULT 1;
+                ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "RefreshTokenHash" text NULL;
+                ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "RefreshTokenExpiresAt" timestamp with time zone NULL;
+                CREATE INDEX IF NOT EXISTS "IX_Users_RefreshTokenHash"
+                    ON "Users" ("RefreshTokenHash")
+                    WHERE "RefreshTokenHash" IS NOT NULL;
+                """);
+            return;
+        }
+
+        EnsureSqliteColumn(context, "Users", "TokenVersion", "INTEGER NOT NULL DEFAULT 1");
+        EnsureSqliteColumn(context, "Users", "RefreshTokenHash", "TEXT NULL");
+        EnsureSqliteColumn(context, "Users", "RefreshTokenExpiresAt", "TEXT NULL");
+        context.Database.ExecuteSqlRaw(
+            """CREATE INDEX IF NOT EXISTS "IX_Users_RefreshTokenHash" ON "Users" ("RefreshTokenHash");""");
     }
 
     private static void EnsurePaidAtColumn(QLStudyDbContext context, bool isPostgres)
@@ -515,14 +538,29 @@ public static class DatabaseSchemaBootstrap
         var indexStatements = new[]
         {
             """CREATE INDEX IF NOT EXISTS "IX_Users_CenterId_Email" ON "Users" ("CenterId", "Email");""",
+            """CREATE INDEX IF NOT EXISTS "IX_Classes_Center_Semester" ON "Classes" ("CenterId", "SemesterId");""",
+            """CREATE INDEX IF NOT EXISTS "IX_Attendances_Center_Class_Date" ON "Attendances" ("CenterId", "ClassId", "Date");""",
             """CREATE INDEX IF NOT EXISTS "IX_Attendances_ClassId_Date" ON "Attendances" ("ClassId", "Date");""",
+            """CREATE INDEX IF NOT EXISTS "IX_StudentPenalties_Center_Class_Date" ON "StudentPenalties" ("CenterId", "ClassId", "Date");""",
             """CREATE INDEX IF NOT EXISTS "IX_StudentPenalties_ClassId_Date" ON "StudentPenalties" ("ClassId", "Date");""",
             """CREATE INDEX IF NOT EXISTS "IX_StudentScores_StudentId_ClassId" ON "StudentScores" ("StudentId", "ClassId");""",
+            """
+            CREATE INDEX IF NOT EXISTS "IX_TuitionPayments_Center_Class_Period"
+            ON "TuitionPayments" ("CenterId", "ClassId", "TuitionPeriodId");
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS "IX_TuitionAdjustments_Center_Class_Period"
+            ON "TuitionAdjustments" ("CenterId", "ClassId", "TuitionPeriodId");
+            """,
             """
             CREATE INDEX IF NOT EXISTS "IX_TuitionPayments_Student_Class_Period"
             ON "TuitionPayments" ("StudentId", "ClassId", "TuitionPeriodId");
             """,
             """CREATE INDEX IF NOT EXISTS "IX_TuitionPayments_Class_Period" ON "TuitionPayments" ("ClassId", "TuitionPeriodId");""",
+            """
+            CREATE INDEX IF NOT EXISTS "IX_StudentClassEnrollments_Center_Class_Status"
+            ON "StudentClassEnrollments" ("CenterId", "ClassId", "Status");
+            """,
             """CREATE INDEX IF NOT EXISTS "IX_StudentClassEnrollments_StudentId_ClassId" ON "StudentClassEnrollments" ("StudentId", "ClassId");""",
             """CREATE INDEX IF NOT EXISTS "IX_StudentClassEnrollments_ClassId_Status" ON "StudentClassEnrollments" ("ClassId", "Status");""",
             """CREATE INDEX IF NOT EXISTS "IX_Announcements_ClassId" ON "Announcements" ("ClassId");""",

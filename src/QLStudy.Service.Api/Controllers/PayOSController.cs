@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using PayOS;
@@ -30,6 +31,7 @@ public class PayOSController : BaseApiController
 
     public sealed record CreatePaymentLinkDto(int StudentId, int? ClassId, int PeriodId, decimal Amount);
 
+    [Authorize]
     [HttpPost("create-payment-link")]
     public async Task<IActionResult> CreatePaymentLink([FromBody] CreatePaymentLinkDto dto)
     {
@@ -63,7 +65,9 @@ public class PayOSController : BaseApiController
 
         var center = await Context.Centers
             .AsNoTracking()
-            .FirstOrDefaultAsync(c => c.Id == student.CenterId);
+            .Where(c => c.Id == student.CenterId)
+            .Select(c => new { c.PayOSClientId, c.PayOSApiKey, c.PayOSChecksumKey })
+            .FirstOrDefaultAsync();
 
         if (center == null
             || string.IsNullOrWhiteSpace(center.PayOSClientId)
@@ -132,6 +136,7 @@ public class PayOSController : BaseApiController
         }
     }
 
+    [AllowAnonymous]
     [HttpPost("webhook")]
     public async Task<IActionResult> HandleWebhook([FromBody] Webhook webhookBody)
     {
@@ -161,7 +166,9 @@ public class PayOSController : BaseApiController
             var center = await Context.Centers
                 .IgnoreQueryFilters()
                 .AsNoTracking()
-                .FirstOrDefaultAsync(c => c.Id == transaction.CenterId);
+                .Where(c => c.Id == transaction.CenterId)
+                .Select(c => new { c.PayOSClientId, c.PayOSApiKey, c.PayOSChecksumKey })
+                .FirstOrDefaultAsync();
 
             if (center == null
                 || string.IsNullOrWhiteSpace(center.PayOSClientId)

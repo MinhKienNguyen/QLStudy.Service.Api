@@ -1,8 +1,7 @@
 using System.Net;
-using Microsoft.EntityFrameworkCore;
+using QLStudy.Application.Common.Caching;
 using QLStudy.Application.Common.Tenancy;
 using QLStudy.Domain.Constants;
-using QLStudy.Infrastructure.Data;
 
 namespace QLStudy.Service.Api.Middleware;
 
@@ -17,37 +16,50 @@ public sealed class TenantMiddleware
 
     public async Task InvokeAsync(
         HttpContext context,
-        QLStudyDbContext dbContext,
+        IAppCacheService appCache,
         ICurrentTenant currentTenant)
     {
-        var centerCode = ResolveRequestedCenterCode(context);
-        if (!string.IsNullOrWhiteSpace(centerCode))
-        {
-            var normalizedCode = centerCode.Trim();
-            var center = await dbContext.Centers
-                .IgnoreQueryFilters()
-                .AsNoTracking()
-                .FirstOrDefaultAsync(c => c.Code == normalizedCode && c.Status == EntityStatuses.Active);
+        var requestedCode = ResolveRequestedCenterCode(context);
 
-            if (center != null)
+        // Authenticated requests MUST strictly lock to the signed JWT center_id claim
+        if (context.User.Identity?.IsAuthenticated == true)
+        {
+            var centerIdClaim = context.User.FindFirst(AuthConstants.CenterIdClaim)?.Value;
+            if (int.TryParse(centerIdClaim, out var claimCenterId) && claimCenterId > 0)
             {
-                currentTenant.SetTenant(center.Id, center.Code);
+                var userCenter = await appCache.GetCenterByIdAsync(claimCenterId, context.RequestAborted);
+                if (userCenter == null)
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    await context.Response.WriteAsJsonAsync(
+                        new { message = "Trung tâm của tài khoản không còn hoạt động." },
+                        context.RequestAborted);
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(requestedCode)
+                    && !string.Equals(requestedCode.Trim(), userCenter.Code, StringComparison.OrdinalIgnoreCase))
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    await context.Response.WriteAsJsonAsync(
+                        new { message = "Không được phép chuyển đổi trái phép sang trung tâm khác." },
+                        context.RequestAborted);
+                    return;
+                }
+
+                currentTenant.SetTenant(userCenter.Id, userCenter.Code);
                 await _next(context);
                 return;
             }
         }
 
-        var centerIdClaim = context.User.FindFirst(AuthConstants.CenterIdClaim)?.Value;
-        if (int.TryParse(centerIdClaim, out var claimCenterId) && claimCenterId > 0)
+        // Anonymous requests (Login, Public Branding) may resolve tenant by header or subdomain
+        if (!string.IsNullOrWhiteSpace(requestedCode))
         {
-            var userCenter = await dbContext.Centers
-                .IgnoreQueryFilters()
-                .AsNoTracking()
-                .FirstOrDefaultAsync(c => c.Id == claimCenterId && c.Status == EntityStatuses.Active);
-
-            if (userCenter != null)
+            var center = await appCache.GetCenterByCodeAsync(requestedCode, context.RequestAborted);
+            if (center != null)
             {
-                currentTenant.SetTenant(userCenter.Id, userCenter.Code);
+                currentTenant.SetTenant(center.Id, center.Code);
             }
         }
 
@@ -59,7 +71,7 @@ public sealed class TenantMiddleware
         var headerCode = context.Request.Headers[AuthConstants.CenterCodeHeader].FirstOrDefault();
         if (!string.IsNullOrWhiteSpace(headerCode))
         {
-            return headerCode;
+            return headerCode.Trim();
         }
 
         var host = context.Request.Host.Host;

@@ -1,14 +1,18 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using QLStudy.Domain.Constants;
 using QLStudy.Domain.Services;
 using QLStudy.Infrastructure.Data;
+using QLStudy.Service.Api.Authentication;
 using QLStudy.Service.Api.Services.Attendances;
 
 namespace QLStudy.API.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
+[RequireScreenPermission(ScreenKeys.Attendance)]
 public class AttendanceController : BaseApiController
 {
     private const string InvalidDateMessage = "Định dạng ngày không hợp lệ. Vui lòng sử dụng yyyy-MM-dd.";
@@ -227,17 +231,39 @@ public class AttendanceController : BaseApiController
             return ForbiddenMessage("Bạn không có quyền xem lịch sử điểm danh lớp học này.");
         }
 
-        var attendances = await Context.Attendances
+        // Group directly in SQL instead of loading every student row across the entire semester into RAM
+        var groupedByDate = await Context.Attendances
+            .AsNoTracking()
             .Where(a => a.ClassId == classId)
-            .Select(a => new { a.Date, a.Status })
-            .ToListAsync(cancellationToken);
-
-        var result = attendances
-            .GroupBy(a => a.Date.Date)
+            .GroupBy(a => a.Date)
             .Select(g => new
             {
-                date = g.Key.ToString(AuthConstants.IsoDateFormat),
-                status = AttendanceWorkflowService.ResolveDayStatus(g.Select(x => x.Status))
+                Date = g.Key,
+                Total = g.Count(),
+                HolidayCount = g.Count(x => x.Status == AttendanceStatuses.Holiday),
+                ClassOffCount = g.Count(x => x.Status == AttendanceStatuses.ClassOff)
+            })
+            .ToListAsync(cancellationToken);
+
+        var result = groupedByDate
+            .GroupBy(g => g.Date.Date)
+            .Select(day =>
+            {
+                var total = day.Sum(x => x.Total);
+                var holidays = day.Sum(x => x.HolidayCount);
+                var classOffs = day.Sum(x => x.ClassOffCount);
+
+                var status = total > 0 && holidays == total
+                    ? AttendanceStatuses.Holiday
+                    : total > 0 && classOffs == total
+                        ? AttendanceStatuses.ClassOff
+                        : "Normal";
+
+                return new
+                {
+                    date = day.Key.ToString(AuthConstants.IsoDateFormat),
+                    status
+                };
             })
             .OrderByDescending(x => x.date)
             .ToList();

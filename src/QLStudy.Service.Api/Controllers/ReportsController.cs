@@ -1,15 +1,19 @@
-﻿using Microsoft.AspNetCore.Mvc;
+﻿using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 using QLStudy.Domain.Services;
 using QLStudy.Infrastructure.Data;
+using QLStudy.Service.Api.Authentication;
 using QLStudy.Service.Api.Services.Reports;
 
 namespace QLStudy.API.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
+[RequireScreenPermission(ScreenKeys.Reports)]
 public class ReportsController : BaseApiController
 {
     private const string SemesterNotFoundMessage = "Học kỳ không tồn tại.";
@@ -34,11 +38,12 @@ public class ReportsController : BaseApiController
         }
 
         var semesters = await Context.Semesters
+            .AsNoTracking()
             .OrderBy(s => s.Id)
             .Select(s => new { s.Id, s.Name })
             .ToListAsync();
 
-        var classesQuery = Context.Classes.AsQueryable();
+        var classesQuery = Context.Classes.AsNoTracking().AsQueryable();
         if (user.Role == UserRoles.Teacher)
         {
             classesQuery = ScopeClassesForTeacher(classesQuery, user);
@@ -52,6 +57,7 @@ public class ReportsController : BaseApiController
         var studentLinks = classIds.Count == 0
             ? []
             : await Context.StudentClasses
+                .AsNoTracking()
                 .Where(sc => classIds.Contains(sc.ClassId))
                 .Select(sc => new { sc.ClassId, sc.StudentId })
                 .ToListAsync();
@@ -101,6 +107,7 @@ public class ReportsController : BaseApiController
         var sumsByPeriod = scope.ClassIds.Count == 0 || periodIds.Count == 0
             ? new Dictionary<int, decimal>()
             : await Context.TuitionPayments
+                .AsNoTracking()
                 .Where(tp => scope.ClassIds.Contains(tp.ClassId) && periodIds.Contains(tp.TuitionPeriodId))
                 .GroupBy(tp => tp.TuitionPeriodId)
                 .Select(g => new { PeriodId = g.Key, Total = g.Sum(tp => tp.AmountPaid) })
@@ -134,6 +141,7 @@ public class ReportsController : BaseApiController
         var revenueByClass = scope.ClassIds.Count == 0 || periodIds.Count == 0
             ? new Dictionary<int, decimal>()
             : await Context.TuitionPayments
+                .AsNoTracking()
                 .Where(tp => scope.ClassIds.Contains(tp.ClassId) && periodIds.Contains(tp.TuitionPeriodId))
                 .GroupBy(tp => tp.ClassId)
                 .Select(g => new { ClassId = g.Key, Amount = g.Sum(tp => tp.AmountPaid) })
@@ -142,12 +150,14 @@ public class ReportsController : BaseApiController
         var enrollments = scope.ClassIds.Count == 0
             ? []
             : await Context.StudentClassEnrollments
+                .AsNoTracking()
                 .Where(e => scope.ClassIds.Contains(e.ClassId))
                 .ToListAsync();
 
         var studentClasses = scope.ClassIds.Count == 0
             ? []
             : await Context.StudentClasses
+                .AsNoTracking()
                 .Include(sc => sc.Student)
                 .Where(sc => scope.ClassIds.Contains(sc.ClassId))
                 .ToListAsync();
@@ -194,13 +204,14 @@ public class ReportsController : BaseApiController
             return Forbid();
         }
 
-        var period = await Context.TuitionPeriods.FirstOrDefaultAsync(p => p.Id == periodId);
+        var period = await Context.TuitionPeriods.AsNoTracking().FirstOrDefaultAsync(p => p.Id == periodId);
         if (period == null || period.SemesterId != semesterId)
         {
             return BadRequest(new { message = "Kỳ thu hoặc học kỳ không hợp lệ." });
         }
 
         var queryStudentClasses = Context.StudentClasses
+            .AsNoTracking()
             .Include(sc => sc.Student)
             .Include(sc => sc.Class)
             .Where(sc => sc.Class != null && sc.Class.SemesterId == semesterId);
@@ -225,6 +236,7 @@ public class ReportsController : BaseApiController
         var enrollments = allowedClassIds.Count == 0
             ? []
             : await Context.StudentClassEnrollments
+                .AsNoTracking()
                 .Where(e => allowedClassIds.Contains(e.ClassId) && allowedStudentIds.Contains(e.StudentId))
                 .ToListAsync();
 
@@ -235,12 +247,14 @@ public class ReportsController : BaseApiController
         var payments = allowedClassIds.Count == 0
             ? []
             : await Context.TuitionPayments
+                .AsNoTracking()
                 .Where(p => p.TuitionPeriodId == periodId && allowedClassIds.Contains(p.ClassId))
                 .ToListAsync();
 
         var adjustments = allowedClassIds.Count == 0
             ? []
             : await Context.TuitionAdjustments
+                .AsNoTracking()
                 .Where(a => a.TuitionPeriodId == periodId && allowedClassIds.Contains(a.ClassId))
                 .ToListAsync();
 
@@ -333,8 +347,8 @@ public class ReportsController : BaseApiController
         }
 
         var classesQuery = user.Role == UserRoles.Teacher
-            ? ScopeClassesForTeacher(Context.Classes, user)
-            : Context.Classes.AsQueryable();
+            ? ScopeClassesForTeacher(Context.Classes.AsNoTracking(), user)
+            : Context.Classes.AsNoTracking().AsQueryable();
 
         var scope = await ReportDataContextLoader.LoadScopeAsync(
             Context,

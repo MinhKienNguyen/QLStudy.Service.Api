@@ -25,18 +25,20 @@ public static class ReportDataContextLoader
         int? fromPeriodId,
         int? toPeriodId)
     {
-        var semesterExists = await context.Semesters.AnyAsync(s => s.Id == semesterId);
+        var semesterExists = await context.Semesters.AsNoTracking().AnyAsync(s => s.Id == semesterId);
         if (!semesterExists)
         {
             return null;
         }
 
         var classes = await scopedClassesQuery
+            .AsNoTracking()
             .Where(c => c.SemesterId == semesterId)
             .OrderBy(c => c.Name)
             .ToListAsync();
 
         var allPeriods = await context.TuitionPeriods
+            .AsNoTracking()
             .Where(p => p.SemesterId == semesterId)
             .OrderBy(p => p.DisplayOrder)
             .ToListAsync();

@@ -20,17 +20,20 @@ public static class EnrollmentAttendanceReportBuilder
         }
 
         var studentClasses = await context.StudentClasses
+            .AsNoTracking()
             .Include(sc => sc.Student)
             .Include(sc => sc.Class)
             .Where(sc => scope.ClassIds.Contains(sc.ClassId))
             .ToListAsync();
 
         var enrollments = await context.StudentClassEnrollments
+            .AsNoTracking()
             .Where(e => scope.ClassIds.Contains(e.ClassId))
             .OrderBy(e => e.Id)
             .ToListAsync();
 
         var attendances = await context.Attendances
+            .AsNoTracking()
             .Where(a => scope.ClassIds.Contains(a.ClassId) &&
                         a.Date >= scope.DateRangeStartUtc &&
                         a.Date < scope.DateRangeEndExclusiveUtc)

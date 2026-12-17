@@ -1,14 +1,17 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 using QLStudy.Domain.Services;
 using QLStudy.Infrastructure.Data;
+using QLStudy.Service.Api.Authentication;
 
 namespace QLStudy.API.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
 public class ClassesController : BaseApiController
 {
     public ClassesController(QLStudyDbContext context)
@@ -31,6 +34,7 @@ public class ClassesController : BaseApiController
         }
 
         var query = Context.Classes
+            .AsNoTracking()
             .Include(c => c.Schedules)
             .AsQueryable();
 
@@ -64,6 +68,7 @@ public class ClassesController : BaseApiController
         }
 
         var cls = await Context.Classes
+            .AsNoTracking()
             .Include(c => c.Schedules)
             .FirstOrDefaultAsync(c => c.Id == id);
 
@@ -80,6 +85,8 @@ public class ClassesController : BaseApiController
         return cls;
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Classes)]
     [HttpPost]
     public async Task<ActionResult<Class>> CreateClass([FromBody] Class cls)
     {
@@ -117,6 +124,8 @@ public class ClassesController : BaseApiController
         return CreatedAtAction(nameof(GetClass), new { id = newClass.Id }, newClass);
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Classes)]
     [HttpPut("{id:int}")]
     public async Task<IActionResult> UpdateClass(int id, [FromBody] Class cls)
     {
@@ -160,6 +169,8 @@ public class ClassesController : BaseApiController
         return NoContent();
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Classes)]
     [HttpDelete("{id:int}")]
     public async Task<IActionResult> DeleteClass(int id)
     {
@@ -192,6 +203,8 @@ public class ClassesController : BaseApiController
         return NoContent();
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Classes)]
     [HttpPost("{classId:int}/schedules")]
     public async Task<IActionResult> SetSchedules(int classId, [FromBody] List<ClassSchedule> newSchedules)
     {

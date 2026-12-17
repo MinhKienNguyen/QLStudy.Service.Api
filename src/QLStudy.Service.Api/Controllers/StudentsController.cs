@@ -1,14 +1,18 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 using QLStudy.Domain.Services;
 using QLStudy.Infrastructure.Data;
+using QLStudy.Service.Api.Authentication;
+using QLStudy.Service.Api.Services.Students;
 
 namespace QLStudy.API.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
 public class StudentsController : BaseApiController
 {
     public StudentsController(QLStudyDbContext context)
@@ -70,8 +74,12 @@ public class StudentsController : BaseApiController
         public List<int> RewardIds { get; set; } = [];
     }
 
+    [RequireScreenPermission(ScreenKeys.Students, ScreenKeys.Schedule, ScreenKeys.Penalties)]
     [HttpGet]
-    public async Task<ActionResult<IEnumerable<StudentResponseDto>>> GetStudents(int? classId, int? semesterId)
+    public async Task<ActionResult<IEnumerable<StudentResponseDto>>> GetStudents(
+        int? classId,
+        int? semesterId,
+        CancellationToken cancellationToken)
     {
         var user = await GetCurrentUserAsync();
         if (user == null)
@@ -133,12 +141,13 @@ public class StudentsController : BaseApiController
             query = query.Where(s => s.StudentClasses.Any(sc => sc.Class != null && sc.Class.SemesterId == semesterId.Value));
         }
 
-        var students = await query.OrderBy(s => s.Name).ToListAsync();
+        var students = await query.OrderBy(s => s.Name).ToListAsync(cancellationToken);
         return Ok(students.Select(s => ToDto(s, scopedClassIds)).ToList());
     }
 
+    [RequireScreenPermission(ScreenKeys.Students, ScreenKeys.Schedule, ScreenKeys.Penalties)]
     [HttpGet("{id:int}")]
-    public async Task<ActionResult<StudentResponseDto>> GetStudent(int id)
+    public async Task<ActionResult<StudentResponseDto>> GetStudent(int id, CancellationToken cancellationToken)
     {
         var user = await GetCurrentUserAsync();
         if (user == null)
@@ -151,7 +160,7 @@ public class StudentsController : BaseApiController
             return Forbid();
         }
 
-        var student = await BuildStudentGraphQuery().FirstOrDefaultAsync(s => s.Id == id);
+        var student = await BuildStudentGraphQuery().FirstOrDefaultAsync(s => s.Id == id, cancellationToken);
         if (student == null)
         {
             return NotFound();
@@ -173,6 +182,8 @@ public class StudentsController : BaseApiController
         return Ok(ToDto(student, scopedClassIds));
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Students, ScreenKeys.Schedule)]
     [HttpPost]
     public async Task<ActionResult<Student>> CreateStudent([FromBody] StudentSaveDto dto)
     {
@@ -217,6 +228,7 @@ public class StudentsController : BaseApiController
         return CreatedAtAction(nameof(GetStudent), new { id = student.Id }, student);
     }
 
+    [RequireScreenPermission(ScreenKeys.Students, ScreenKeys.Schedule)]
     [HttpPut("{id:int}")]
     public async Task<IActionResult> UpdateStudent(int id, [FromBody] StudentSaveDto dto)
     {
@@ -293,6 +305,8 @@ public class StudentsController : BaseApiController
         return NoContent();
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Students)]
     [HttpPost("{studentId:int}/classes/{classId:int}/pause")]
     public Task<IActionResult> PauseClassEnrollment(
         int studentId,
@@ -300,6 +314,8 @@ public class StudentsController : BaseApiController
         [FromBody] EnrollmentStatusDto dto) =>
         CloseCurrentEnrollmentAsync(studentId, classId, dto, EntityStatuses.Paused);
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Students)]
     [HttpPost("{studentId:int}/classes/{classId:int}/stop")]
     public Task<IActionResult> StopClassEnrollment(
         int studentId,
@@ -307,6 +323,8 @@ public class StudentsController : BaseApiController
         [FromBody] EnrollmentStatusDto dto) =>
         CloseCurrentEnrollmentAsync(studentId, classId, dto, EntityStatuses.Stopped);
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Students)]
     [HttpPost("{studentId:int}/classes/{classId:int}/resume")]
     public async Task<IActionResult> ResumeClassEnrollment(
         int studentId,
@@ -374,6 +392,8 @@ public class StudentsController : BaseApiController
         return Ok(new { message = "Cập nhật học lại thành công." });
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.Students)]
     [HttpDelete("{id:int}")]
     public async Task<IActionResult> DeleteStudent(int id)
     {
@@ -410,7 +430,7 @@ public class StudentsController : BaseApiController
     }
 
     [HttpGet("{id:int}/dashboard-data")]
-    public async Task<IActionResult> GetDashboardData(int id)
+    public async Task<IActionResult> GetDashboardData(int id, CancellationToken cancellationToken)
     {
         var user = await GetCurrentUserAsync();
         if (user == null)
@@ -418,61 +438,19 @@ public class StudentsController : BaseApiController
             return Unauthorized();
         }
 
-        if (!await CanViewStudentDashboardAsync(user, id))
+        if (!await CanViewStudentDashboardAsync(user, id, cancellationToken))
         {
             return Forbid();
         }
 
-        var student = await Context.Students.FirstOrDefaultAsync(s => s.Id == id);
-        if (student == null)
-        {
-            return NotFound();
-        }
-
-        var activeSemester = await Context.Semesters.FirstOrDefaultAsync(s => s.IsActive)
-            ?? await Context.Semesters.OrderByDescending(s => s.Id).FirstOrDefaultAsync();
-
-        if (activeSemester == null)
-        {
-            return Ok(BuildEmptyDashboardResponse(student.Name));
-        }
-
-        var studentClasses = await Context.StudentClasses
-            .Include(sc => sc.Class)
-                .ThenInclude(c => c!.Schedules)
-            .Include(sc => sc.Class)
-                .ThenInclude(c => c!.Teacher)
-            .Where(sc => sc.StudentId == id && sc.Class != null && sc.Class.SemesterId == activeSemester.Id)
-            .ToListAsync();
-
-        var schedules = studentClasses
-            .SelectMany(sc => sc.Class!.Schedules.Select(sched => new
-            {
-                className = sc.Class.Name,
-                dayOfWeek = sched.DayOfWeek,
-                timeSlot = sched.TimeSlot,
-                room = sc.Class.Teacher != null ? $"GV: {sc.Class.Teacher.FullName}" : "Theo lịch trung tâm"
-            }))
-            .ToList();
-
-        var attendanceSummary = await BuildAttendanceSummaryAsync(id, activeSemester.Id);
-        var tuitionSummary = await BuildStudentTuitionSummaryAsync(student, activeSemester.Id, studentClasses);
-        var penalties = await LoadStudentPenaltiesAsync(id, activeSemester.Id);
-        var announcements = await LoadStudentAnnouncementsAsync(studentClasses.Select(sc => sc.ClassId).ToList());
-
-        return Ok(new
-        {
-            studentName = student.Name,
-            schedules,
-            tuition = tuitionSummary,
-            attendance = attendanceSummary,
-            penalties,
-            announcements
-        });
+        var payload = await StudentPortalDashboardService.BuildAsync(Context, id, cancellationToken);
+        return payload == null ? NotFound() : Ok(payload);
     }
 
     private IQueryable<Student> BuildStudentGraphQuery() =>
         Context.Students
+            .AsNoTracking()
+            .AsSplitQuery()
             .Include(s => s.StudentClasses)
                 .ThenInclude(sc => sc.Class)
             .Include(s => s.StudentClassEnrollments)
@@ -480,7 +458,10 @@ public class StudentsController : BaseApiController
             .Include(s => s.StudentRewards)
                 .ThenInclude(sr => sr.RewardOption);
 
-    private async Task<bool> CanViewStudentDashboardAsync(User user, int studentId)
+    private async Task<bool> CanViewStudentDashboardAsync(
+        User user,
+        int studentId,
+        CancellationToken cancellationToken)
     {
         if (user.Role == UserRoles.Manager)
         {
@@ -494,245 +475,17 @@ public class StudentsController : BaseApiController
 
         if (user.Role == UserRoles.Teacher)
         {
-            var accessibleClassIds = await ScopeClassesForTeacher(Context.Classes, user)
+            var accessibleClassIds = await ScopeClassesForTeacher(Context.Classes.AsNoTracking(), user)
                 .Select(c => c.Id)
-                .ToListAsync();
+                .ToListAsync(cancellationToken);
 
             return await Context.StudentClasses
-                .AnyAsync(sc => sc.StudentId == studentId && accessibleClassIds.Contains(sc.ClassId));
+                .AsNoTracking()
+                .AnyAsync(sc => sc.StudentId == studentId && accessibleClassIds.Contains(sc.ClassId), cancellationToken);
         }
 
         return false;
     }
-
-    private async Task<object> BuildAttendanceSummaryAsync(int studentId, int semesterId)
-    {
-        var statuses = await Context.Attendances
-            .Where(a => a.StudentId == studentId && a.Class != null && a.Class.SemesterId == semesterId)
-            .Select(a => a.Status)
-            .ToListAsync();
-
-        var presentCount = statuses.Count(s => s == AttendanceStatuses.Present);
-        var lateCount = statuses.Count(s => s == AttendanceStatuses.Late);
-        var absentCount = statuses.Count(s => s == AttendanceStatuses.Absent);
-        var total = presentCount + lateCount + absentCount;
-
-        var rate = total == 0 ? 100 : (int)Math.Round((double)(presentCount + lateCount) / total * 100);
-        var statusLabel = rate switch
-        {
-            < 70 => "Cần cố gắng",
-            < 90 => "Khá",
-            _ => "Xuất sắc"
-        };
-
-        return new
-        {
-            attendanceRate = rate,
-            attendanceStatus = statusLabel,
-            presentCount,
-            lateCount,
-            absentCount
-        };
-    }
-
-    private async Task<object> BuildStudentTuitionSummaryAsync(
-        Student student,
-        int semesterId,
-        IReadOnlyList<StudentClass> studentClasses)
-    {
-        var currentPeriod = await Context.TuitionPeriods
-            .Where(p => p.SemesterId == semesterId)
-            .OrderByDescending(p => p.DisplayOrder)
-            .FirstOrDefaultAsync();
-
-        decimal totalDueThousands = 0;
-        decimal totalPaidThousands = 0;
-
-        if (currentPeriod != null)
-        {
-            var adjustments = await Context.TuitionAdjustments
-                .Where(a => a.StudentId == student.Id && a.TuitionPeriodId == currentPeriod.Id)
-                .ToListAsync();
-
-            var adjustmentMap = adjustments
-                .GroupBy(a => a.ClassId)
-                .ToDictionary(g => g.Key, g => g.Last());
-
-            var payments = await Context.TuitionPayments
-                .Where(p => p.StudentId == student.Id && p.TuitionPeriodId == currentPeriod.Id)
-                .ToListAsync();
-
-            var paymentMap = payments
-                .GroupBy(p => p.ClassId)
-                .ToDictionary(g => g.Key, g => g.Sum(x => x.AmountPaid));
-
-            foreach (var sc in studentClasses)
-            {
-                var standardFee = sc.Class!.TuitionFee;
-                var adjustedFee = adjustmentMap.TryGetValue(sc.ClassId, out var adj)
-                    ? TuitionCalculationService.CalculateAdjustedTuition(
-                        standardFee,
-                        adj.AdjustmentType,
-                        adj.AdjustmentValue)
-                    : standardFee;
-
-                totalDueThousands += adjustedFee;
-                if (paymentMap.TryGetValue(sc.ClassId, out var paid))
-                {
-                    totalPaidThousands += paid;
-                }
-            }
-        }
-
-        var fullDueVnd = TuitionCalculationService.NormalizeVndAmount(totalDueThousands);
-        var fullPaidVnd = TuitionCalculationService.NormalizeVndAmount(totalPaidThousands);
-        var isPaid = fullDueVnd <= 0 || fullPaidVnd >= fullDueVnd;
-        var monthLabel = currentPeriod?.MonthName ?? "Chưa mở kỳ thu";
-
-        var center = await Context.Centers
-            .AsNoTracking()
-            .FirstOrDefaultAsync(c => c.Id == student.CenterId);
-
-        var qrUrl = BuildSafePaymentQrUrl(center, student.Name, monthLabel, Math.Max(0, fullDueVnd - fullPaidVnd));
-        var isPayOSConfigured = center != null
-            && !string.IsNullOrWhiteSpace(center.PayOSClientId)
-            && !string.IsNullOrWhiteSpace(center.PayOSApiKey)
-            && !string.IsNullOrWhiteSpace(center.PayOSChecksumKey);
-
-        return new
-        {
-            monthName = monthLabel,
-            amountDue = fullDueVnd,
-            amountPaid = fullPaidVnd,
-            isPaid,
-            bankTitle = center?.BankName ?? string.Empty,
-            accountNumber = center?.BankAccountNumber ?? string.Empty,
-            accountName = center?.BankAccountName ?? string.Empty,
-            qrUrl,
-            isPayOSConfigured,
-            studentId = student.Id,
-            periodId = currentPeriod?.Id ?? 0
-        };
-    }
-
-    private static string? BuildSafePaymentQrUrl(
-        Center? center,
-        string studentName,
-        string monthLabel,
-        long remainingVnd)
-    {
-        if (center == null)
-        {
-            return null;
-        }
-
-        if (!string.IsNullOrWhiteSpace(center.PaymentQrCode))
-        {
-            return center.PaymentQrCode;
-        }
-
-        // Never fallback to a fake hardcoded bank account number
-        if (string.IsNullOrWhiteSpace(center.BankAccountNumber) || string.IsNullOrWhiteSpace(center.BankName))
-        {
-            return null;
-        }
-
-        var bankCode = ResolveVietQrBankCode(center.BankName);
-        if (bankCode == null)
-        {
-            return null;
-        }
-
-        var info = Uri.EscapeDataString($"QLSTUDY {studentName} HP {monthLabel}");
-        var escapedAccount = Uri.EscapeDataString(center.BankAccountNumber.Trim());
-        return $"https://img.vietqr.io/image/{bankCode}/{escapedAccount}/compact.png?amount={remainingVnd}&addInfo={info}";
-    }
-
-    private static string? ResolveVietQrBankCode(string bankName)
-    {
-        var lower = bankName.ToLowerInvariant();
-        return lower switch
-        {
-            _ when lower.Contains("vietcombank") || lower.Contains("vcb") => "vietcombank",
-            _ when lower.Contains("techcombank") || lower.Contains("tcb") => "techcombank",
-            _ when lower.Contains("mbbank") || lower.Contains("mb") => "mb",
-            _ when lower.Contains("vietinbank") || lower.Contains("ctg") => "vietinbank",
-            _ when lower.Contains("acb") => "acb",
-            _ when lower.Contains("tpbank") => "tpbank",
-            _ when lower.Contains("vpbank") => "vpbank",
-            _ when lower.Contains("sacombank") => "sacombank",
-            _ when lower.Contains("agribank") => "agribank",
-            _ when lower.Contains("bidv") => "bidv",
-            _ => null
-        };
-    }
-
-    private async Task<object> LoadStudentPenaltiesAsync(int studentId, int semesterId)
-    {
-        var raw = await Context.StudentPenalties
-            .Include(p => p.Class)
-            .Include(p => p.PenaltyRule)
-            .Where(p => p.StudentId == studentId && p.Class != null && p.Class.SemesterId == semesterId)
-            .OrderByDescending(p => p.Date)
-            .Select(p => new
-            {
-                className = p.Class!.Name,
-                ruleName = p.PenaltyRule!.Name,
-                p.Date,
-                p.Amount,
-                p.Note
-            })
-            .ToListAsync();
-
-        return raw
-            .Select(p => new
-            {
-                p.className,
-                p.ruleName,
-                date = p.Date.ToString(AuthConstants.IsoDateFormat),
-                amount = TuitionCalculationService.NormalizeVndAmount(p.Amount),
-                note = p.Note
-            })
-            .ToList();
-    }
-
-    private async Task<object> LoadStudentAnnouncementsAsync(List<int> classIds)
-    {
-        var now = DateTime.UtcNow;
-        return await Context.Announcements
-            .Include(a => a.Class)
-            .Where(a => a.StartDate == null || a.StartDate <= now)
-            .Where(a => a.EndDate == null || a.EndDate >= now)
-            .Where(a => a.Type == "Center" || (a.Type == "Class" && a.ClassId.HasValue && classIds.Contains(a.ClassId.Value)))
-            .OrderByDescending(a => a.CreatedAt)
-            .Select(a => new
-            {
-                title = a.Title,
-                content = a.Content,
-                type = a.Type,
-                className = a.Class != null ? a.Class.Name : null,
-                createdAt = a.CreatedAt
-            })
-            .ToListAsync();
-    }
-
-    private static object BuildEmptyDashboardResponse(string studentName) =>
-        new
-        {
-            studentName,
-            schedules = Array.Empty<object>(),
-            tuition = new { monthName = "N/A", amountDue = 0, amountPaid = 0, isPaid = true },
-            attendance = new
-            {
-                attendanceRate = 100,
-                attendanceStatus = "N/A",
-                presentCount = 0,
-                lateCount = 0,
-                absentCount = 0
-            },
-            penalties = Array.Empty<object>(),
-            announcements = Array.Empty<object>()
-        };
 
     private static StudentResponseDto ToDto(Student student, IReadOnlySet<int>? scopedClassIds)
     {

@@ -1,13 +1,16 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 using QLStudy.Infrastructure.Data;
+using QLStudy.Service.Api.Authentication;
 
 namespace QLStudy.API.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
 public class AnnouncementsController : BaseApiController
 {
     public AnnouncementsController(QLStudyDbContext context)
@@ -35,7 +38,7 @@ public class AnnouncementsController : BaseApiController
             return Unauthorized();
         }
 
-        var query = Context.Announcements.AsQueryable();
+        var query = Context.Announcements.AsNoTracking().AsQueryable();
 
         if (user.Role == UserRoles.Teacher)
         {
@@ -67,6 +70,7 @@ public class AnnouncementsController : BaseApiController
             .ToListAsync();
     }
 
+    [RequireScreenPermission(ScreenKeys.Announcements)]
     [HttpGet("{id:int}")]
     public async Task<ActionResult<Announcement>> GetAnnouncement(int id)
     {
@@ -81,7 +85,9 @@ public class AnnouncementsController : BaseApiController
             return Forbid();
         }
 
-        var announcement = await Context.Announcements.FirstOrDefaultAsync(a => a.Id == id);
+        var announcement = await Context.Announcements
+            .AsNoTracking()
+            .FirstOrDefaultAsync(a => a.Id == id);
         if (announcement == null)
         {
             return NotFound();
@@ -97,6 +103,7 @@ public class AnnouncementsController : BaseApiController
         return announcement;
     }
 
+    [RequireScreenPermission(ScreenKeys.Announcements)]
     [HttpPost]
     public async Task<IActionResult> CreateAnnouncement([FromBody] AnnouncementInputDto dto)
     {
@@ -135,6 +142,7 @@ public class AnnouncementsController : BaseApiController
         return CreatedAtAction(nameof(GetAnnouncement), new { id = announcement.Id }, announcement);
     }
 
+    [RequireScreenPermission(ScreenKeys.Announcements)]
     [HttpPut("{id:int}")]
     public async Task<IActionResult> UpdateAnnouncement(int id, [FromBody] AnnouncementInputDto dto)
     {
@@ -184,6 +192,7 @@ public class AnnouncementsController : BaseApiController
         return NoContent();
     }
 
+    [RequireScreenPermission(ScreenKeys.Announcements)]
     [HttpDelete("{id:int}")]
     public async Task<IActionResult> DeleteAnnouncement(int id)
     {

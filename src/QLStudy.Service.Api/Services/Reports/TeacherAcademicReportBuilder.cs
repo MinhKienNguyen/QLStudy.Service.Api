@@ -48,26 +48,31 @@ public static class TeacherAcademicReportBuilder
         var periodIds = scope.SelectedPeriods.Select(p => p.Id).ToList();
 
         var teachers = await context.Users
+            .AsNoTracking()
             .Where(u => u.Role == UserRoles.Teacher || u.Role == UserRoles.Manager)
             .Select(u => new { u.Id, u.FullName })
             .ToDictionaryAsync(u => u.Id, u => u.FullName);
 
         var subjects = await context.Subjects
+            .AsNoTracking()
             .Select(s => new { s.Id, s.Name })
             .ToDictionaryAsync(s => s.Id, s => s.Name);
 
         var studentClasses = await context.StudentClasses
+            .AsNoTracking()
             .Include(sc => sc.Student)
             .Include(sc => sc.Class)
             .Where(sc => scope.ClassIds.Contains(sc.ClassId))
             .ToListAsync();
 
         var enrollments = await context.StudentClassEnrollments
+            .AsNoTracking()
             .Where(e => scope.ClassIds.Contains(e.ClassId))
             .OrderBy(e => e.Id)
             .ToListAsync();
 
         var attendances = await context.Attendances
+            .AsNoTracking()
             .Where(a => scope.ClassIds.Contains(a.ClassId) &&
                         a.Date >= scope.DateRangeStartUtc &&
                         a.Date < scope.DateRangeEndExclusiveUtc)
@@ -76,12 +81,14 @@ public static class TeacherAcademicReportBuilder
         var revenueByClass = periodIds.Count == 0
             ? new Dictionary<int, decimal>()
             : await context.TuitionPayments
+                .AsNoTracking()
                 .Where(p => scope.ClassIds.Contains(p.ClassId) && periodIds.Contains(p.TuitionPeriodId))
                 .GroupBy(p => p.ClassId)
                 .Select(g => new { ClassId = g.Key, Total = g.Sum(x => x.AmountPaid) })
                 .ToDictionaryAsync(x => x.ClassId, x => x.Total);
 
         var scoresInWindow = await context.StudentScores
+            .AsNoTracking()
             .Where(s => scope.ClassIds.Contains(s.ClassId) &&
                         s.Date >= scope.DateRangeStartUtc &&
                         s.Date < scope.DateRangeEndExclusiveUtc)
@@ -93,12 +100,14 @@ public static class TeacherAcademicReportBuilder
         var rewardCounts = studentIds.Count == 0
             ? new Dictionary<int, int>()
             : await context.StudentRewards
+                .AsNoTracking()
                 .Where(sr => studentIds.Contains(sr.StudentId))
                 .GroupBy(sr => sr.StudentId)
                 .Select(g => new { StudentId = g.Key, Count = g.Count() })
                 .ToDictionaryAsync(x => x.StudentId, x => x.Count);
 
         var penalties = await context.StudentPenalties
+            .AsNoTracking()
             .Where(p => scope.ClassIds.Contains(p.ClassId) &&
                         p.Date >= scope.DateRangeStartUtc &&
                         p.Date < scope.DateRangeEndExclusiveUtc)

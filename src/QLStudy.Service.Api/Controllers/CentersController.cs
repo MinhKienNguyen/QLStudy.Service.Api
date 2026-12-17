@@ -1,8 +1,11 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using QLStudy.Application.Common.Caching;
 using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 using QLStudy.Infrastructure.Data;
+using QLStudy.Service.Api.Authentication;
 
 namespace QLStudy.API.Controllers;
 
@@ -34,9 +37,12 @@ public class CentersController : BaseApiController
         "cyan"
     };
 
-    public CentersController(QLStudyDbContext context)
+    private readonly IAppCacheService _appCache;
+
+    public CentersController(QLStudyDbContext context, IAppCacheService appCache)
         : base(context)
     {
+        _appCache = appCache;
     }
 
     public sealed class CenterBrandingModel
@@ -60,38 +66,53 @@ public class CentersController : BaseApiController
         public string? PayOSChecksumKey { get; set; }
     }
 
+    [AllowAnonymous]
     [HttpGet("branding")]
-    public async Task<IActionResult> GetBranding()
+    public async Task<IActionResult> GetBranding(CancellationToken cancellationToken)
     {
-        var user = await GetCurrentUserAsync();
-        var centerId = user?.CenterId ?? (CurrentTenant.CenterId > 0 ? CurrentTenant.CenterId : 1);
-        var center = await Context.Centers
-            .AsNoTracking()
-            .FirstOrDefaultAsync(c => c.Id == centerId);
+        var userCtx = GetCurrentUserContext();
+        var centerId = userCtx?.CenterId ?? (CurrentTenant.CenterId > 0 ? CurrentTenant.CenterId : 1);
 
-        if (center == null)
+        var meta = await _appCache.GetCenterByIdAsync(centerId, cancellationToken);
+        if (meta == null)
         {
             return NotFound();
         }
 
-        return Ok(MapBrandingResponse(center));
+        // Project ONLY LogoUrl instead of SELECT * (prevents loading PaymentQrCode & PayOS secrets)
+        var logoUrl = await Context.Centers
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(c => c.Id == centerId)
+            .Select(c => c.LogoUrl)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        return Ok(new
+        {
+            centerId = meta.Id,
+            code = meta.Code,
+            name = meta.Name,
+            logoUrl,
+            logoIcon = meta.LogoIcon,
+            uiTemplate = meta.UiTemplate,
+            uiColorMode = meta.UiColorMode,
+            uiAccentTheme = meta.UiAccentTheme
+        });
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
     [HttpPut("branding")]
-    public async Task<IActionResult> UpdateBranding([FromBody] CenterBrandingModel model)
+    public async Task<IActionResult> UpdateBranding(
+        [FromBody] CenterBrandingModel model,
+        CancellationToken cancellationToken)
     {
-        var user = await GetCurrentUserAsync();
-        if (user == null)
+        var userCtx = GetCurrentUserContext();
+        if (userCtx == null)
         {
             return Unauthorized();
         }
 
-        if (user.Role != UserRoles.Manager)
-        {
-            return ForbiddenMessage("Chỉ Quản lý Trung tâm mới có quyền thay đổi giao diện và nhận diện thương hiệu.");
-        }
-
-        var center = await Context.Centers.FirstOrDefaultAsync(c => c.Id == user.CenterId);
+        var center = await Context.Centers.FirstOrDefaultAsync(c => c.Id == userCtx.CenterId, cancellationToken);
         if (center == null)
         {
             return NotFound();
@@ -125,63 +146,72 @@ public class CentersController : BaseApiController
             center.UiAccentTheme = model.UiAccentTheme.Trim().ToLowerInvariant();
         }
 
-        await Context.SaveChangesAsync();
+        await Context.SaveChangesAsync(cancellationToken);
+        _appCache.InvalidateCenter(center.Id, center.Code);
+
         return Ok(MapBrandingResponse(center));
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.PaymentConfig)]
     [HttpGet("payment-settings")]
-    public async Task<IActionResult> GetPaymentSettings()
+    public async Task<IActionResult> GetPaymentSettings(CancellationToken cancellationToken)
     {
-        var user = await GetCurrentUserAsync();
-        if (user == null)
+        var userCtx = GetCurrentUserContext();
+        if (userCtx == null)
         {
             return Unauthorized();
         }
 
-        if (user.Role != UserRoles.Manager)
-        {
-            return ForbiddenMessage("Chỉ Quản lý Trung tâm mới có quyền xem cấu hình thanh toán.");
-        }
-
-        var center = await Context.Centers
+        var settings = await Context.Centers
             .AsNoTracking()
-            .FirstOrDefaultAsync(c => c.Id == user.CenterId);
+            .Where(c => c.Id == userCtx.CenterId)
+            .Select(c => new
+            {
+                c.BankName,
+                c.BankAccountNumber,
+                c.BankAccountName,
+                c.PaymentQrCode,
+                c.PayOSClientId,
+                HasApiKey = !string.IsNullOrWhiteSpace(c.PayOSApiKey),
+                HasChecksum = !string.IsNullOrWhiteSpace(c.PayOSChecksumKey)
+            })
+            .FirstOrDefaultAsync(cancellationToken);
 
-        if (center == null)
+        if (settings == null)
         {
             return NotFound();
         }
 
         return Ok(new
         {
-            bankName = center.BankName,
-            bankAccountNumber = center.BankAccountNumber,
-            bankAccountName = center.BankAccountName,
-            paymentQrCode = center.PaymentQrCode,
-            payOSClientId = center.PayOSClientId,
-            payOSApiKey = string.IsNullOrWhiteSpace(center.PayOSApiKey) ? string.Empty : AuthConstants.MaskedSecret,
-            payOSChecksumKey = string.IsNullOrWhiteSpace(center.PayOSChecksumKey) ? string.Empty : AuthConstants.MaskedSecret,
-            hasPayOSConfigured = !string.IsNullOrWhiteSpace(center.PayOSClientId)
-                && !string.IsNullOrWhiteSpace(center.PayOSApiKey)
-                && !string.IsNullOrWhiteSpace(center.PayOSChecksumKey)
+            bankName = settings.BankName,
+            bankAccountNumber = settings.BankAccountNumber,
+            bankAccountName = settings.BankAccountName,
+            paymentQrCode = settings.PaymentQrCode,
+            payOSClientId = settings.PayOSClientId,
+            payOSApiKey = settings.HasApiKey ? AuthConstants.MaskedSecret : string.Empty,
+            payOSChecksumKey = settings.HasChecksum ? AuthConstants.MaskedSecret : string.Empty,
+            hasPayOSConfigured = !string.IsNullOrWhiteSpace(settings.PayOSClientId)
+                && settings.HasApiKey
+                && settings.HasChecksum
         });
     }
 
+    [Authorize(Roles = UserRoles.Manager)]
+    [RequireScreenPermission(ScreenKeys.PaymentConfig)]
     [HttpPost("payment-settings")]
-    public async Task<IActionResult> SavePaymentSettings([FromBody] PaymentSettingsModel model)
+    public async Task<IActionResult> SavePaymentSettings(
+        [FromBody] PaymentSettingsModel model,
+        CancellationToken cancellationToken)
     {
-        var user = await GetCurrentUserAsync();
-        if (user == null)
+        var userCtx = GetCurrentUserContext();
+        if (userCtx == null)
         {
             return Unauthorized();
         }
 
-        if (user.Role != UserRoles.Manager)
-        {
-            return ForbiddenMessage("Chỉ Quản lý Trung tâm mới có quyền cập nhật cấu hình thanh toán.");
-        }
-
-        var center = await Context.Centers.FirstOrDefaultAsync(c => c.Id == user.CenterId);
+        var center = await Context.Centers.FirstOrDefaultAsync(c => c.Id == userCtx.CenterId, cancellationToken);
         if (center == null)
         {
             return NotFound();
@@ -204,10 +234,11 @@ public class CentersController : BaseApiController
 
         if (model.PayOSChecksumKey != null && model.PayOSChecksumKey != AuthConstants.MaskedSecret)
         {
-            center.PayOSChecksumKey = string.IsNullOrWhiteSpace(model.PayOSChecksumKey) ? null : model.PayOSChecksumKey.Trim();
+            var trimmed = model.PayOSChecksumKey.Trim();
+            center.PayOSChecksumKey = string.IsNullOrWhiteSpace(trimmed) ? null : trimmed;
         }
 
-        await Context.SaveChangesAsync();
+        await Context.SaveChangesAsync(cancellationToken);
         return Ok(new { success = true });
     }
 

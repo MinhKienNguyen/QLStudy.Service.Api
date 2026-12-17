@@ -89,6 +89,7 @@ public static class FinancialReportBuilder
         var periodIds = scope.SelectedPeriods.Select(p => p.Id).ToList();
 
         var studentClasses = await context.StudentClasses
+            .AsNoTracking()
             .Include(sc => sc.Student)
             .Include(sc => sc.Class)
             .Where(sc => scope.ClassIds.Contains(sc.ClassId))
@@ -100,18 +101,22 @@ public static class FinancialReportBuilder
         var enrollments = studentIds.Count == 0
             ? []
             : await context.StudentClassEnrollments
+                .AsNoTracking()
                 .Where(e => scope.ClassIds.Contains(e.ClassId) && studentIds.Contains(e.StudentId))
                 .ToListAsync();
 
         var payments = await context.TuitionPayments
+            .AsNoTracking()
             .Where(p => scope.ClassIds.Contains(p.ClassId) && periodIds.Contains(p.TuitionPeriodId))
             .ToListAsync();
 
         var adjustments = await context.TuitionAdjustments
+            .AsNoTracking()
             .Where(a => scope.ClassIds.Contains(a.ClassId) && periodIds.Contains(a.TuitionPeriodId))
             .ToListAsync();
 
         var payOsList = await context.PayOSTransactions
+            .AsNoTracking()
             .Where(t => periodIds.Contains(t.TuitionPeriodId) &&
                         (!t.ClassId.HasValue || scope.ClassIds.Contains(t.ClassId.Value)))
             .ToListAsync();

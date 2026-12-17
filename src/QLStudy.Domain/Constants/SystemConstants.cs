@@ -91,12 +91,16 @@ public static class ScreenKeys
 public static class AuthConstants
 {
     public const string SessionCookieName = "qlstudy_session";
+    public const string RefreshCookieName = "qlstudy_refresh";
     public const string CenterCodeHeader = "X-Center-Code";
     public const string CenterIdClaim = "center_id";
+    public const string TokenVersionClaim = "token_ver";
     public const string JwtIssuer = "QLStudy.API";
     public const string JwtAudience = "QLStudy.Frontend";
     public const string IsoDateFormat = "yyyy-MM-dd";
     public const string MaskedSecret = "********";
+    public const int AccessTokenMinutes = 30;
+    public const int RefreshTokenDays = 7;
 }
 
 public static class UiTemplateDefaults

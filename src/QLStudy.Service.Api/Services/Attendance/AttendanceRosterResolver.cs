@@ -28,12 +28,14 @@ internal static class AttendanceRosterResolver
         }
 
         var studentClasses = await context.StudentClasses
+            .AsNoTracking()
             .Include(sc => sc.Student)
             .Include(sc => sc.Class)
             .Where(sc => classIds.Contains(sc.ClassId) && sc.Student != null && sc.Class != null)
             .ToListAsync(cancellationToken);
 
         var enrollments = await context.StudentClassEnrollments
+            .AsNoTracking()
             .Where(e => classIds.Contains(e.ClassId))
             .OrderBy(e => e.Id)
             .ToListAsync(cancellationToken);
