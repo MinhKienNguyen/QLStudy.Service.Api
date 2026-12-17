@@ -1,289 +1,376 @@
 using System.Data;
+using System.Text;
 using ExcelDataReader;
 using Microsoft.EntityFrameworkCore;
 using QLStudy.Domain.Entities;
 
-namespace QLStudy.Infrastructure.Data
+namespace QLStudy.Infrastructure.Data;
+
+public class ExcelSeeder
 {
-    public class ExcelSeeder
+    private static readonly IReadOnlyDictionary<int, string> DayNamesByColumn = new Dictionary<int, string>
     {
-        private readonly QLStudyDbContext _context;
+        { 1, "T2" },
+        { 2, "T3" },
+        { 3, "T4" },
+        { 4, "T5" },
+        { 5, "T6" },
+        { 6, "T7" },
+        { 7, "CN" }
+    };
 
-        public ExcelSeeder(QLStudyDbContext context)
+    private static readonly HashSet<string> SkippedStudentRowLabels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "tổng",
+        "tổng cộng",
+        "học sinh",
+        "tên học sinh",
+        "tên hs",
+        "tên"
+    };
+
+    private readonly QLStudyDbContext _context;
+
+    public ExcelSeeder(QLStudyDbContext context)
+    {
+        _context = context;
+    }
+
+    public void Seed(string filePath)
+    {
+        if (!File.Exists(filePath))
         {
-            _context = context;
+            throw new FileNotFoundException($"Excel file not found at: {filePath}");
         }
 
-        public void Seed(string filePath)
-        {
-            if (!File.Exists(filePath))
-            {
-                throw new FileNotFoundException($"Excel file not found at: {filePath}");
-            }
+        SeedDefaultRewardOptions();
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
-            // Seed default reward options if they don't exist
-            var defaultRewards = new[] { "Học sinh xuất sắc", "Chuyên cần", "Tiến bộ vượt bậc" };
-            foreach (var rewardName in defaultRewards)
+        using var stream = File.Open(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = ExcelReaderFactory.CreateReader(stream);
+        var dataSet = reader.AsDataSet();
+
+        foreach (DataTable table in dataSet.Tables)
+        {
+            ImportSheet(table);
+        }
+    }
+
+    private void SeedDefaultRewardOptions()
+    {
+        string[] defaultRewards = ["Học sinh xuất sắc", "Chuyên cần", "Tiến bộ vượt bậc"];
+        var existing = _context.RewardOptions
+            .Select(r => r.Name)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var added = false;
+        foreach (var rewardName in defaultRewards)
+        {
+            if (!existing.Contains(rewardName))
             {
-                if (!_context.RewardOptions.Any(r => r.Name == rewardName))
-                {
-                    _context.RewardOptions.Add(new RewardOption { Name = rewardName });
-                }
+                _context.RewardOptions.Add(new RewardOption { Name = rewardName });
+                added = true;
             }
+        }
+
+        if (added)
+        {
             _context.SaveChanges();
+        }
+    }
 
-            // Required for ExcelDataReader encoding support
-            System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+    private void ImportSheet(DataTable table)
+    {
+        var sheetName = table.TableName;
+        RemoveExistingSemester(sheetName);
 
-            using var stream = File.Open(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var reader = ExcelReaderFactory.CreateReader(stream);
-            var result = reader.AsDataSet();
+        var semester = new Semester
+        {
+            Name = sheetName,
+            IsActive = sheetName == "Sheet1"
+        };
+        _context.Semesters.Add(semester);
+        _context.SaveChanges();
 
-            foreach (DataTable table in result.Tables)
-            {
-                string sheetName = table.TableName;
-                
-                // Delete existing semester if it has the same name to prevent duplicates on re-import
-                var existingSemester = _context.Semesters
-                    .Include(s => s.Classes)
-                    .Include(s => s.TuitionPeriods)
-                    .FirstOrDefault(s => s.Name == sheetName);
-                if (existingSemester != null)
-                {
-                    _context.Semesters.Remove(existingSemester);
-                    _context.SaveChanges();
-                }
-
-                var semester = new Semester
-                {
-                    Name = sheetName,
-                    IsActive = sheetName == "Sheet1" // Make the newer/larger sheet active by default
-                };
-                _context.Semesters.Add(semester);
-                _context.SaveChanges();
-
-                // 1. Parse Schedule Grid (Rows 0-6 in DataTable, representing Excel rows 1-7)
-                var classDict = new Dictionary<string, Class>();
-                
-                // Row 0 has days of week. B1 is Col index 1, C1 is 2, etc.
-                // Col 1 = T2, Col 2 = T3, Col 3 = T4, Col 4 = T5, Col 5 = T6, Col 6 = T7, Col 7 = CN
-                var dayNames = new Dictionary<int, string>
-                {
-                    { 1, "T2" }, { 2, "T3" }, { 3, "T4" }, { 4, "T5" }, { 5, "T6" }, { 6, "T7" }, { 7, "CN" }
-                };
-
-                for (int rowIndex = 1; rowIndex < 7; rowIndex++) // Excel rows 2 to 7
-                {
-                    if (rowIndex >= table.Rows.Count) break;
-                    var row = table.Rows[rowIndex];
-                    string timeSlot = row[0]?.ToString()?.Trim() ?? "";
-                    if (string.IsNullOrEmpty(timeSlot)) continue;
-
-                    for (int colIndex = 1; colIndex <= 7; colIndex++)
-                    {
-                        if (colIndex >= table.Columns.Count) break;
-                        string className = row[colIndex]?.ToString()?.Trim() ?? "";
-                        if (string.IsNullOrEmpty(className)) continue;
-
-                        if (!dayNames.TryGetValue(colIndex, out string? dayOfWeek)) continue;
-
-                        // Normalize combined classes or split by + if necessary,
-                        // but for schedule we store the exact label.
-                        if (!classDict.TryGetValue(className, out var cls))
-                        {
-                            cls = new Class
-                            {
-                                Name = className,
-                                SemesterId = semester.Id
-                            };
-                            _context.Classes.Add(cls);
-                            _context.SaveChanges();
-                            classDict[className] = cls;
-                        }
-
-                        var schedule = new ClassSchedule
-                        {
-                            ClassId = cls.Id,
-                            DayOfWeek = dayOfWeek,
-                            TimeSlot = timeSlot
-                        };
-                        _context.ClassSchedules.Add(schedule);
-                    }
-                }
-                _context.SaveChanges();
-
-                // 2. Parse Tuition Header (Row 7, representing Excel Row 8)
-                // We'll scan row 7 for all columns that represent months (e.g. T7, T8, T9, T10, T11, T12, T1, T2, T3, T4, T5)
-                var tuitionPeriods = new Dictionary<int, TuitionPeriod>();
-                var headerRow = table.Rows[7];
-
-                int displayOrder = 1;
-                for (int colIndex = 2; colIndex < table.Columns.Count; colIndex++) // Starts from Col C or D
-                {
-                    string headerVal = headerRow[colIndex]?.ToString()?.Trim() ?? "";
-                    if (string.IsNullOrEmpty(headerVal)) continue;
-
-                    // Match month columns like T9, T10, T1, etc.
-                    if (headerVal.StartsWith("T") && int.TryParse(headerVal.Substring(1), out _))
-                    {
-                        var period = new TuitionPeriod
-                        {
-                            SemesterId = semester.Id,
-                            MonthName = headerVal,
-                            DisplayOrder = displayOrder++
-                        };
-                        _context.TuitionPeriods.Add(period);
-                        _context.SaveChanges();
-                        tuitionPeriods[colIndex] = period;
-                    }
-                }
-
-                // 3. Parse Students (Row 8 onwards, representing Excel Row 9 onwards)
-                string currentClassName = "Chưa phân lớp";
-                
-                // Determine sheet structure
-                // Sheet 1 (Trang_tính1) has Starting Month in Col C (index 2) and Month Columns from Col D (index 3) onwards
-                // Sheet 2 (Sheet1) has no Starting Month column, and Month Columns from Col C (index 2) onwards
-                bool isSheet1 = sheetName == "Trang_tính1";
-
-                for (int rowIndex = 8; rowIndex < table.Rows.Count; rowIndex++)
-                {
-                    var row = table.Rows[rowIndex];
-                    string studentName = row[1]?.ToString()?.Trim() ?? ""; // Col B (index 1) is student name
-                    string classColVal = row[0]?.ToString()?.Trim() ?? "";  // Col A (index 0) is class name
-
-                    if (!string.IsNullOrEmpty(classColVal))
-                    {
-                        // Check if it's a totals row
-                        if (classColVal.StartsWith("Tổng") || classColVal.StartsWith("tổng"))
-                        {
-                            break; // Stop when reaching the summary total row
-                        }
-                        currentClassName = classColVal;
-                    }
-
-                    if (string.IsNullOrEmpty(studentName)) continue;
-
-                    // Skip headers or summary row labels
-                    string lowerName = studentName.ToLower();
-                    if (lowerName == "tổng" || lowerName == "tổng cộng" || lowerName == "học sinh" || 
-                        lowerName == "tên học sinh" || lowerName == "tên hs" || lowerName == "tên")
-                    {
-                        continue;
-                    }
-
-                    // Check if current class exists in Db, if not, create it
-                    if (!classDict.TryGetValue(currentClassName, out var studentClass))
-                    {
-                        studentClass = new Class
-                        {
-                            Name = currentClassName,
-                            SemesterId = semester.Id
-                        };
-                        _context.Classes.Add(studentClass);
-                        _context.SaveChanges();
-                        classDict[currentClassName] = studentClass;
-                    }
-
-                    // Extract Starting Month
-                    string startMonth = "";
-                    if (isSheet1)
-                    {
-                        startMonth = row[2]?.ToString()?.Trim() ?? ""; // Col C (index 2) is joined month
-                    }
-                    else
-                    {
-                        startMonth = "T7"; // Default for Sheet1
-                    }
-
-                    // Check if Student already exists in this semester to avoid duplicates
-                    var student = _context.Students
-                        .Include(s => s.StudentClasses)
-                        .FirstOrDefault(s => s.Name == studentName && s.StudentClasses.Any(sc => sc.Class!.SemesterId == semester.Id));
-
-                    if (student == null)
-                    {
-                        student = new Student
-                        {
-                            Name = studentName,
-                            StartMonth = startMonth
-                        };
-                        _context.Students.Add(student);
-                        _context.SaveChanges();
-                    }
-
-                    // Enroll student in class (StudentClass join entity)
-                    var studentClassRel = _context.StudentClasses
-                        .FirstOrDefault(sc => sc.StudentId == student.Id && sc.ClassId == studentClass.Id);
-                    if (studentClassRel == null)
-                    {
-                        studentClassRel = new StudentClass
-                        {
-                            StudentId = student.Id,
-                            ClassId = studentClass.Id
-                        };
-                        _context.StudentClasses.Add(studentClassRel);
-                        _context.SaveChanges();
-                    }
-
-                    // Parse Tuition Payments for this student and this class
-                    foreach (var kvp in tuitionPeriods)
-                    {
-                        int colIndex = kvp.Key;
-                        var period = kvp.Value;
-
-                        // Ensure we do not read outside columns
-                        if (colIndex >= table.Columns.Count) continue;
-
-                        string cellVal = row[colIndex]?.ToString()?.Trim() ?? "";
-                        decimal amountPaid = ParsePaymentAmount(cellVal);
-
-                        if (amountPaid > 0)
-                        {
-                            var payment = new TuitionPayment
-                            {
-                                StudentId = student.Id,
-                                ClassId = studentClass.Id, // Link payment to class
-                                TuitionPeriodId = period.Id,
-                                AmountPaid = amountPaid,
-                                Notes = cellVal.Contains('+') ? $"Nhập tay: {cellVal}" : ""
-                            };
-                            _context.TuitionPayments.Add(payment);
-                        }
-                    }
-                }
-                _context.SaveChanges();
-            }
+        var classByName = ParseScheduleGrid(table, semester.Id);
+        if (table.Rows.Count <= 7)
+        {
+            return;
         }
 
-        private decimal ParsePaymentAmount(string text)
+        var tuitionPeriods = ParseTuitionHeader(table, semester.Id);
+        ParseStudentRows(table, semester.Id, sheetName == "Trang_tính1", classByName, tuitionPeriods);
+    }
+
+    private void RemoveExistingSemester(string sheetName)
+    {
+        var existingSemester = _context.Semesters
+            .Include(s => s.Classes)
+            .Include(s => s.TuitionPeriods)
+            .FirstOrDefault(s => s.Name == sheetName);
+
+        if (existingSemester == null)
         {
-            if (string.IsNullOrWhiteSpace(text)) return 0;
-            
-            // Remove spaces
-            text = text.Replace(" ", "");
+            return;
+        }
 
-            // Handle addition formula in cell (e.g. 1300+1200 or 375+250)
-            if (text.Contains('+'))
+        _context.Semesters.Remove(existingSemester);
+        _context.SaveChanges();
+    }
+
+    private Dictionary<string, Class> ParseScheduleGrid(DataTable table, int semesterId)
+    {
+        var classByName = new Dictionary<string, Class>(StringComparer.OrdinalIgnoreCase);
+        var pendingSchedules = new List<(string ClassName, string DayOfWeek, string TimeSlot)>();
+
+        for (var rowIndex = 1; rowIndex < 7 && rowIndex < table.Rows.Count; rowIndex++)
+        {
+            var row = table.Rows[rowIndex];
+            var timeSlot = row[0]?.ToString()?.Trim() ?? string.Empty;
+            if (timeSlot.Length == 0)
             {
-                var parts = text.Split('+');
-                decimal sum = 0;
-                foreach (var part in parts)
+                continue;
+            }
+
+            CollectRowSchedules(row, table.Columns.Count, semesterId, timeSlot, classByName, pendingSchedules);
+        }
+
+        if (classByName.Count > 0)
+        {
+            _context.SaveChanges();
+        }
+
+        foreach (var (className, dayOfWeek, timeSlot) in pendingSchedules)
+        {
+            _context.ClassSchedules.Add(new ClassSchedule
+            {
+                ClassId = classByName[className].Id,
+                DayOfWeek = dayOfWeek,
+                TimeSlot = timeSlot
+            });
+        }
+
+        if (pendingSchedules.Count > 0)
+        {
+            _context.SaveChanges();
+        }
+
+        return classByName;
+    }
+
+    private void CollectRowSchedules(
+        DataRow row,
+        int columnCount,
+        int semesterId,
+        string timeSlot,
+        Dictionary<string, Class> classByName,
+        List<(string ClassName, string DayOfWeek, string TimeSlot)> pendingSchedules)
+    {
+        for (var colIndex = 1; colIndex <= 7 && colIndex < columnCount; colIndex++)
+        {
+            var className = row[colIndex]?.ToString()?.Trim() ?? string.Empty;
+            if (className.Length == 0 || !DayNamesByColumn.TryGetValue(colIndex, out var dayOfWeek))
+            {
+                continue;
+            }
+
+            if (!classByName.ContainsKey(className))
+            {
+                var cls = new Class
                 {
-                    if (decimal.TryParse(part, out decimal val))
-                    {
-                        sum += val;
-                    }
-                }
-                return sum;
+                    Name = className,
+                    SemesterId = semesterId
+                };
+                _context.Classes.Add(cls);
+                classByName[className] = cls;
             }
 
-            if (decimal.TryParse(text, out decimal valSingle))
+            pendingSchedules.Add((className, dayOfWeek, timeSlot));
+        }
+    }
+
+    private Dictionary<int, TuitionPeriod> ParseTuitionHeader(DataTable table, int semesterId)
+    {
+        var tuitionPeriods = new Dictionary<int, TuitionPeriod>();
+        var headerRow = table.Rows[7];
+        var displayOrder = 1;
+
+        for (var colIndex = 2; colIndex < table.Columns.Count; colIndex++)
+        {
+            var headerVal = headerRow[colIndex]?.ToString()?.Trim() ?? string.Empty;
+            if (!headerVal.StartsWith('T') || !int.TryParse(headerVal[1..], out _))
             {
-                return valSingle;
+                continue;
             }
 
+            var period = new TuitionPeriod
+            {
+                SemesterId = semesterId,
+                MonthName = headerVal,
+                DisplayOrder = displayOrder++
+            };
+            _context.TuitionPeriods.Add(period);
+            tuitionPeriods[colIndex] = period;
+        }
+
+        if (tuitionPeriods.Count > 0)
+        {
+            _context.SaveChanges();
+        }
+
+        return tuitionPeriods;
+    }
+
+    private void ParseStudentRows(
+        DataTable table,
+        int semesterId,
+        bool hasStartMonthCol,
+        Dictionary<string, Class> classByName,
+        IReadOnlyDictionary<int, TuitionPeriod> tuitionPeriods)
+    {
+        var currentClassName = "Chưa phân lớp";
+        var studentByName = new Dictionary<string, Student>(StringComparer.OrdinalIgnoreCase);
+        var enrolledPairs = new HashSet<(int StudentId, int ClassId)>();
+
+        for (var rowIndex = 8; rowIndex < table.Rows.Count; rowIndex++)
+        {
+            var row = table.Rows[rowIndex];
+            var classColVal = row[0]?.ToString()?.Trim() ?? string.Empty;
+
+            if (classColVal.Length > 0)
+            {
+                if (classColVal.StartsWith("Tổng", StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                currentClassName = classColVal;
+            }
+
+            var studentName = table.Columns.Count > 1 ? row[1]?.ToString()?.Trim() ?? string.Empty : string.Empty;
+            if (studentName.Length == 0 || SkippedStudentRowLabels.Contains(studentName))
+            {
+                continue;
+            }
+
+            var studentClass = GetOrCreateClass(currentClassName, semesterId, classByName);
+            var startMonth = hasStartMonthCol && table.Columns.Count > 2
+                ? row[2]?.ToString()?.Trim() ?? string.Empty
+                : "T7";
+
+            var student = GetOrCreateStudent(studentName, startMonth, studentByName);
+            if (enrolledPairs.Add((student.Id, studentClass.Id)))
+            {
+                _context.StudentClasses.Add(new StudentClass
+                {
+                    StudentId = student.Id,
+                    ClassId = studentClass.Id,
+                    StartMonth = startMonth
+                });
+            }
+
+            CollectStudentPayments(row, table.Columns.Count, student.Id, studentClass.Id, tuitionPeriods);
+        }
+
+        _context.SaveChanges();
+    }
+
+    private Class GetOrCreateClass(
+        string className,
+        int semesterId,
+        Dictionary<string, Class> classByName)
+    {
+        if (classByName.TryGetValue(className, out var existing))
+        {
+            return existing;
+        }
+
+        var created = new Class
+        {
+            Name = className,
+            SemesterId = semesterId
+        };
+        _context.Classes.Add(created);
+        _context.SaveChanges();
+        classByName[className] = created;
+        return created;
+    }
+
+    private Student GetOrCreateStudent(
+        string studentName,
+        string startMonth,
+        Dictionary<string, Student> studentByName)
+    {
+        if (studentByName.TryGetValue(studentName, out var existing))
+        {
+            return existing;
+        }
+
+        var created = new Student
+        {
+            Name = studentName,
+            StartMonth = startMonth
+        };
+        _context.Students.Add(created);
+        _context.SaveChanges();
+        studentByName[studentName] = created;
+        return created;
+    }
+
+    private void CollectStudentPayments(
+        DataRow row,
+        int columnCount,
+        int studentId,
+        int classId,
+        IReadOnlyDictionary<int, TuitionPeriod> tuitionPeriods)
+    {
+        foreach (var (colIndex, period) in tuitionPeriods)
+        {
+            if (colIndex >= columnCount)
+            {
+                continue;
+            }
+
+            var cellVal = row[colIndex]?.ToString()?.Trim() ?? string.Empty;
+            var amountPaid = ParsePaymentAmount(cellVal);
+            if (amountPaid <= 0)
+            {
+                continue;
+            }
+
+            _context.TuitionPayments.Add(new TuitionPayment
+            {
+                StudentId = studentId,
+                ClassId = classId,
+                TuitionPeriodId = period.Id,
+                AmountPaid = amountPaid,
+                Notes = cellVal.Contains('+') ? $"Nhập tay: {cellVal}" : string.Empty
+            });
+        }
+    }
+
+    private static decimal ParsePaymentAmount(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
             return 0;
         }
+
+        var compact = text.Replace(" ", string.Empty, StringComparison.Ordinal);
+        if (!compact.Contains('+'))
+        {
+            return decimal.TryParse(compact, out var singleVal) ? singleVal : 0;
+        }
+
+        decimal sum = 0;
+        foreach (var part in compact.Split('+', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (decimal.TryParse(part, out var val))
+            {
+                sum += val;
+            }
+        }
+
+        return sum;
     }
 }

@@ -5,7 +5,7 @@ namespace QLStudy.Domain.Entities
     public class Class : ITenantScoped
     {
         public int Id { get; set; }
-        public int CenterId { get; set; } = 1;
+        public int CenterId { get; set; }
         public string Name { get; set; } = string.Empty;
         public int SemesterId { get; set; }
         public int? SubjectId { get; set; }

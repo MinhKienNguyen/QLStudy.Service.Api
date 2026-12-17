@@ -5,7 +5,7 @@ namespace QLStudy.Domain.Entities
     public class Subject : ITenantScoped
     {
         public int Id { get; set; }
-        public int CenterId { get; set; } = 1;
+        public int CenterId { get; set; }
         public string Name { get; set; } = string.Empty;
 
         [JsonIgnore]

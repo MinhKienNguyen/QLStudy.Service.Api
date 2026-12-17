@@ -5,7 +5,7 @@ namespace QLStudy.Domain.Entities
     public class StudentClassEnrollment : ITenantScoped
     {
         public int Id { get; set; }
-        public int CenterId { get; set; } = 1;
+        public int CenterId { get; set; }
         public int StudentId { get; set; }
         public int ClassId { get; set; }
         public string StartMonth { get; set; } = string.Empty;

@@ -1,10 +1,15 @@
-namespace QLStudy.Domain.Entities
+using System.Text.Json.Serialization;
+
+namespace QLStudy.Domain.Entities;
+
+public class ScreenPermission : ITenantScoped
 {
-    public class ScreenPermission
-    {
-        public int Id { get; set; }
-        public string Role { get; set; } = string.Empty; // Manager, Teacher
-        public string ScreenKey { get; set; } = string.Empty; // dashboard, schedule, tuition, students, classes, attendance, reports, subjects, accounts
-        public bool IsAllowed { get; set; }
-    }
+    public int Id { get; set; }
+    public int CenterId { get; set; }
+    public string Role { get; set; } = string.Empty;
+    public string ScreenKey { get; set; } = string.Empty;
+    public bool IsAllowed { get; set; }
+
+    [JsonIgnore]
+    public Center? Center { get; set; }
 }

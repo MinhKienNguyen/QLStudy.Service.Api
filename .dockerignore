@@ -9,5 +9,10 @@
 Backups
 deploy
 qlstudy*.db
+**/*.db
+**/*.db-shm
+**/*.db-wal
+.env
+.env.*
 *.user
 *.suo

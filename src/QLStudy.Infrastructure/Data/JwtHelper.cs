@@ -1,72 +1,79 @@
-using System;
-using System.Collections.Generic;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
 using Microsoft.IdentityModel.Tokens;
+using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 
-namespace QLStudy.Infrastructure.Data
+namespace QLStudy.Infrastructure.Data;
+
+public static class JwtHelper
 {
-    public static class JwtHelper
+    public static string GenerateToken(User user, string? configSecretKey)
     {
-        // 256-bit secret key fallback for JWT signing
-        private const string DefaultSecretKey = "QLStudy_Super_Secure_Secret_Key_For_JWT_Signing_1234567890_Please_Change_In_Production";
-
-        public static string GenerateToken(User user, string? configSecretKey)
+        if (string.IsNullOrWhiteSpace(configSecretKey) || Encoding.UTF8.GetByteCount(configSecretKey) < 32)
         {
-            var keyStr = string.IsNullOrWhiteSpace(configSecretKey) ? DefaultSecretKey : configSecretKey;
-            var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(keyStr));
-            var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
-
-            var claims = new List<Claim>
-            {
-                new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
-                new Claim(JwtRegisteredClaimNames.Email, user.Email),
-                new Claim(ClaimTypes.Role, user.Role),
-                new Claim("name", user.FullName),
-                new Claim("center_id", user.CenterId.ToString())
-            };
-
-            var token = new JwtSecurityToken(
-                issuer: "QLStudy.API",
-                audience: "QLStudy.Frontend",
-                claims: claims,
-                expires: DateTime.UtcNow.AddDays(7),
-                signingCredentials: credentials);
-
-            return new JwtSecurityTokenHandler().WriteToken(token);
+            throw new InvalidOperationException("JWT SecretKey must be configured and at least 32 bytes long.");
         }
 
-        public static ClaimsPrincipal? ValidateToken(string token, string? configSecretKey)
+        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(configSecretKey));
+        var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+
+        var claims = new List<Claim>
         {
-            if (string.IsNullOrEmpty(token)) return null;
+            new(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
+            new(ClaimTypes.NameIdentifier, user.Id.ToString()),
+            new(JwtRegisteredClaimNames.Email, user.Email),
+            new(ClaimTypes.Role, user.Role),
+            new("name", user.FullName),
+            new(AuthConstants.CenterIdClaim, user.CenterId.ToString())
+        };
 
-            var keyStr = string.IsNullOrWhiteSpace(configSecretKey) ? DefaultSecretKey : configSecretKey;
-            var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(keyStr));
+        var token = new JwtSecurityToken(
+            issuer: AuthConstants.JwtIssuer,
+            audience: AuthConstants.JwtAudience,
+            claims: claims,
+            expires: DateTime.UtcNow.AddDays(7),
+            signingCredentials: credentials);
 
-            var tokenHandler = new JwtSecurityTokenHandler();
-            try
+        return new JwtSecurityTokenHandler().WriteToken(token);
+    }
+
+    public static ClaimsPrincipal? ValidateToken(string? token, string? configSecretKey)
+    {
+        if (string.IsNullOrWhiteSpace(token)
+            || string.IsNullOrWhiteSpace(configSecretKey)
+            || Encoding.UTF8.GetByteCount(configSecretKey) < 32)
+        {
+            return null;
+        }
+
+        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(configSecretKey));
+        var tokenHandler = new JwtSecurityTokenHandler();
+
+        try
+        {
+            var validationParameters = new TokenValidationParameters
             {
-                var validationParameters = new TokenValidationParameters
-                {
-                    ValidateIssuer = true,
-                    ValidIssuer = "QLStudy.API",
-                    ValidateAudience = true,
-                    ValidAudience = "QLStudy.Frontend",
-                    ValidateLifetime = true,
-                    ClockSkew = TimeSpan.Zero,
-                    ValidateIssuerSigningKey = true,
-                    IssuerSigningKey = key
-                };
+                ValidateIssuer = true,
+                ValidIssuer = AuthConstants.JwtIssuer,
+                ValidateAudience = true,
+                ValidAudience = AuthConstants.JwtAudience,
+                ValidateLifetime = true,
+                ClockSkew = TimeSpan.FromMinutes(1),
+                ValidateIssuerSigningKey = true,
+                IssuerSigningKey = key
+            };
 
-                var principal = tokenHandler.ValidateToken(token, validationParameters, out SecurityToken validatedToken);
-                return principal;
-            }
-            catch
-            {
-                return null;
-            }
+            return tokenHandler.ValidateToken(token, validationParameters, out _);
+        }
+        catch (SecurityTokenException)
+        {
+            return null;
+        }
+        catch (ArgumentException)
+        {
+            return null;
         }
     }
 }

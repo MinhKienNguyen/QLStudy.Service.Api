@@ -1,18 +1,30 @@
-﻿################################################################################
-# This .gitignore file was automatically created by Microsoft(R) Visual Studio.
-################################################################################
-
-[Bb]in/
+﻿[Bb]in/
 [Oo]bj/
 
 # Visual Studio workspace files
 .vs/
 **/.vs/
+*.user
+*.suo
 
 # Application and diagnostic logs
 *.log
 **/Logs/
 
-# Local production secrets and generated Docker archives
-deploy/.env.production
+# Local databases and backups
+**/*.db
+**/*.db-shm
+**/*.db-wal
+Backups/*.sql
+Backups/*.dump
+
+# Environment secrets (keep only *.example templates)
+.env
+.env.*
+!.env.example
+!.env.*.example
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+!deploy/.env.*.example
 deploy/out/

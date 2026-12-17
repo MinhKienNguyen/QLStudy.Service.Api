@@ -6,7 +6,7 @@ namespace QLStudy.Domain.Entities
     public class Announcement : ITenantScoped
     {
         public int Id { get; set; }
-        public int CenterId { get; set; } = 1;
+        public int CenterId { get; set; }
         public string Title { get; set; } = string.Empty;
         public string Content { get; set; } = string.Empty;
         public string Type { get; set; } = "Center"; // Center, Class

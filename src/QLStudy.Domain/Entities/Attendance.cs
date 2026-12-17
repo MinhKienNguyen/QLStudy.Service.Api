@@ -6,7 +6,7 @@ namespace QLStudy.Domain.Entities
     public class Attendance : ITenantScoped
     {
         public int Id { get; set; }
-        public int CenterId { get; set; } = 1;
+        public int CenterId { get; set; }
         public int ClassId { get; set; }
         public int StudentId { get; set; }
         public DateTime Date { get; set; }
