@@ -6,14 +6,37 @@ using QLStudy.Infrastructure.Data;
 
 namespace QLStudy.Service.Api.Services.Reports;
 
+public sealed class ReportQueryFilter
+{
+    public int SemesterId { get; set; }
+    public int? FromPeriodId { get; set; }
+    public int? ToPeriodId { get; set; }
+    public int? ClassId { get; set; }
+    public int? TeacherId { get; set; }
+    public int? SubjectId { get; set; }
+}
+
+public sealed class StudentReportCardQuery
+{
+    public int SemesterId { get; set; }
+    public int StudentId { get; set; }
+    public int? ClassId { get; set; }
+    public int? FromPeriodId { get; set; }
+    public int? ToPeriodId { get; set; }
+}
+
 public sealed record ScopedReportScope(
     int SemesterId,
+    User CurrentUser,
     IReadOnlyList<Class> Classes,
     IReadOnlyList<int> ClassIds,
     IReadOnlyList<TuitionPeriod> AllPeriods,
     IReadOnlyList<TuitionPeriod> SelectedPeriods,
     DateTime DateRangeStartUtc,
-    DateTime DateRangeEndExclusiveUtc);
+    DateTime DateRangeEndExclusiveUtc)
+{
+    public bool CanViewFinancials => CurrentUser.Role == UserRoles.Manager;
+}
 
 public static class ReportDataContextLoader
 {
@@ -21,39 +44,68 @@ public static class ReportDataContextLoader
         QLStudyDbContext context,
         User currentUser,
         IQueryable<Class> scopedClassesQuery,
-        int semesterId,
-        int? fromPeriodId,
-        int? toPeriodId)
+        ReportQueryFilter filter)
     {
-        var semesterExists = await context.Semesters.AsNoTracking().AnyAsync(s => s.Id == semesterId);
+        var semesterExists = await context.Semesters
+            .AsNoTracking()
+            .AnyAsync(s => s.Id == filter.SemesterId);
+
         if (!semesterExists)
         {
             return null;
         }
 
-        var classes = await scopedClassesQuery
+        var filteredClassesQuery = ApplyClassDimensionFilters(scopedClassesQuery, currentUser, filter);
+        var classes = await filteredClassesQuery
             .AsNoTracking()
-            .Where(c => c.SemesterId == semesterId)
+            .Include(c => c.Schedules)
+            .Where(c => c.SemesterId == filter.SemesterId)
             .OrderBy(c => c.Name)
             .ToListAsync();
 
         var allPeriods = await context.TuitionPeriods
             .AsNoTracking()
-            .Where(p => p.SemesterId == semesterId)
+            .Where(p => p.SemesterId == filter.SemesterId)
             .OrderBy(p => p.DisplayOrder)
             .ToListAsync();
 
-        var selectedPeriods = FilterPeriodsInRange(allPeriods, fromPeriodId, toPeriodId);
+        var selectedPeriods = FilterPeriodsInRange(allPeriods, filter.FromPeriodId, filter.ToPeriodId);
         var (startUtc, endExclusiveUtc) = ResolveUtcDateWindow(selectedPeriods);
 
         return new ScopedReportScope(
-            semesterId,
+            filter.SemesterId,
+            currentUser,
             classes,
             classes.Select(c => c.Id).ToList(),
             allPeriods,
             selectedPeriods,
             startUtc,
             endExclusiveUtc);
+    }
+
+    private static IQueryable<Class> ApplyClassDimensionFilters(
+        IQueryable<Class> query,
+        User currentUser,
+        ReportQueryFilter filter)
+    {
+        if (filter.ClassId.HasValue && filter.ClassId.Value > 0)
+        {
+            query = query.Where(c => c.Id == filter.ClassId.Value);
+        }
+
+        if (filter.SubjectId.HasValue && filter.SubjectId.Value > 0)
+        {
+            query = query.Where(c => c.SubjectId == filter.SubjectId.Value);
+        }
+
+        if (currentUser.Role == UserRoles.Manager && filter.TeacherId.HasValue)
+        {
+            query = filter.TeacherId.Value == 0
+                ? query.Where(c => c.TeacherId == null)
+                : query.Where(c => c.TeacherId == filter.TeacherId.Value);
+        }
+
+        return query;
     }
 
     public static bool IsStudentActiveInPeriod(
@@ -68,18 +120,33 @@ public static class ReportDataContextLoader
             return true;
         }
 
+        return IsStudentActiveInMonth(
+            targetDate,
+            classStartDate,
+            classEndDate,
+            enrollments,
+            fallbackStartMonth);
+    }
+
+    public static bool IsStudentActiveInMonth(
+        DateOnly targetMonthStart,
+        DateOnly? classStartDate,
+        DateOnly? classEndDate,
+        IReadOnlyList<StudentClassEnrollment> enrollments,
+        string fallbackStartMonth)
+    {
         if (enrollments.Count == 0)
         {
             var start = AcademicMonthHelper.ResolveMonthForClassRange(
                 fallbackStartMonth,
                 classStartDate,
                 classEndDate);
-            return start == null || targetDate >= start.Value;
+            return start == null || targetMonthStart >= start.Value;
         }
 
         foreach (var enrollment in enrollments)
         {
-            if (IsDateWithinEnrollment(targetDate, enrollment, classStartDate, classEndDate))
+            if (IsDateWithinEnrollment(targetMonthStart, enrollment, classStartDate, classEndDate))
             {
                 return true;
             }

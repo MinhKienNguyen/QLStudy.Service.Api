@@ -44,7 +44,7 @@ public sealed class AppCacheService : IAppCacheService
         var meta = await db.Centers
             .IgnoreQueryFilters()
             .AsNoTracking()
-            .Where(c => c.Id == centerId && c.Status == EntityStatuses.Active)
+            .Where(c => c.Id == centerId)
             .Select(c => new CachedCenterMeta(
                 c.Id,
                 c.Code,
@@ -53,6 +53,7 @@ public sealed class AppCacheService : IAppCacheService
                 string.IsNullOrWhiteSpace(c.UiTemplate) ? UiTemplateDefaults.Template : c.UiTemplate,
                 string.IsNullOrWhiteSpace(c.UiColorMode) ? UiTemplateDefaults.ColorMode : c.UiColorMode,
                 string.IsNullOrWhiteSpace(c.UiAccentTheme) ? UiTemplateDefaults.AccentTheme : c.UiAccentTheme,
+                c.UiBackgroundColor,
                 c.Status))
             .FirstOrDefaultAsync(cancellationToken);
 
@@ -87,7 +88,7 @@ public sealed class AppCacheService : IAppCacheService
         var meta = await db.Centers
             .IgnoreQueryFilters()
             .AsNoTracking()
-            .Where(c => c.Code == cleanCode && c.Status == EntityStatuses.Active)
+            .Where(c => c.Code == cleanCode)
             .Select(c => new CachedCenterMeta(
                 c.Id,
                 c.Code,
@@ -96,6 +97,7 @@ public sealed class AppCacheService : IAppCacheService
                 string.IsNullOrWhiteSpace(c.UiTemplate) ? UiTemplateDefaults.Template : c.UiTemplate,
                 string.IsNullOrWhiteSpace(c.UiColorMode) ? UiTemplateDefaults.ColorMode : c.UiColorMode,
                 string.IsNullOrWhiteSpace(c.UiAccentTheme) ? UiTemplateDefaults.AccentTheme : c.UiAccentTheme,
+                c.UiBackgroundColor,
                 c.Status))
             .FirstOrDefaultAsync(cancellationToken);
 
@@ -126,6 +128,7 @@ public sealed class AppCacheService : IAppCacheService
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<QLStudyDbContext>();
 
+        var now = DateTime.UtcNow;
         var userRow = await db.Users
             .IgnoreQueryFilters()
             .AsNoTracking()
@@ -139,8 +142,15 @@ public sealed class AppCacheService : IAppCacheService
                 u.PhoneNumber,
                 u.Role,
                 u.Status,
+                u.IsSuperAdmin,
                 u.TokenVersion,
+                u.MustChangePassword,
+                u.TwoFactorEnabled,
                 u.StudentId,
+                ActiveSessionKeys = u.Sessions
+                    .Where(s => !s.IsRevoked && s.ExpiresAt > now)
+                    .Select(s => s.SessionKey)
+                    .ToList(),
                 SubjectIds = u.UserSubjects.Select(us => us.SubjectId).ToList(),
                 AssociatedStudents = u.AssociatedStudents
                     .Select(s => new StudentSummaryItem(s.Id, s.Name))
@@ -161,7 +171,11 @@ public sealed class AppCacheService : IAppCacheService
             userRow.PhoneNumber,
             userRow.Role,
             userRow.Status,
+            userRow.IsSuperAdmin,
             Math.Max(1, userRow.TokenVersion),
+            userRow.MustChangePassword,
+            userRow.TwoFactorEnabled,
+            userRow.ActiveSessionKeys.ToHashSet(StringComparer.Ordinal),
             userRow.SubjectIds.ToHashSet(),
             userRow.StudentId,
             userRow.AssociatedStudents);
@@ -175,6 +189,11 @@ public sealed class AppCacheService : IAppCacheService
         string role,
         CancellationToken cancellationToken = default)
     {
+        if (role == UserRoles.SystemAdmin)
+        {
+            return new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        }
+
         if (role == UserRoles.Manager)
         {
             return ScreenKeys.All.ToDictionary(k => k, _ => true, StringComparer.OrdinalIgnoreCase);

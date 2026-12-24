@@ -3,15 +3,19 @@ using System.IO.Compression;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.ResponseCompression;
 using Microsoft.EntityFrameworkCore;
 using QLStudy.Application.Common.Caching;
 using QLStudy.Application.Common.Tenancy;
 using QLStudy.Infrastructure.Caching;
 using QLStudy.Infrastructure.Data;
+using QLStudy.Infrastructure.Identity;
 using QLStudy.Service.Api.Authentication;
 using QLStudy.Service.Api.Configuration;
 using QLStudy.Service.Api.Middleware;
+using QLStudy.Service.Api.Services.Security;
 using Serilog;
 using TLog;
 using TLog.Extensions;
@@ -28,8 +32,33 @@ Log.Logger = new LoggerConfiguration()
 builder.AddTLog(builder.Configuration, _ => { });
 
 builder.Services.AddHttpContextAccessor();
+
+var dataProtectionKeysPath = builder.Configuration.GetValue<string>("DataProtection:KeysPath")
+    ?? Path.Combine(builder.Environment.ContentRootPath, "Keys");
+Directory.CreateDirectory(dataProtectionKeysPath);
+builder.Services.AddDataProtection()
+    .SetApplicationName("QLStudy")
+    .PersistKeysToFileSystem(new DirectoryInfo(dataProtectionKeysPath));
+
+var trustForwardedHeaders = builder.Configuration.GetValue<bool>("ASPNETCORE_FORWARDEDHEADERS_ENABLED");
+if (trustForwardedHeaders)
+{
+    builder.Services.Configure<ForwardedHeadersOptions>(options =>
+    {
+        options.ForwardedHeaders = ForwardedHeaders.XForwardedFor
+            | ForwardedHeaders.XForwardedProto
+            | ForwardedHeaders.XForwardedHost;
+        options.ForwardLimit = 2;
+        options.KnownIPNetworks.Clear();
+        options.KnownProxies.Clear();
+    });
+}
+
 builder.Services.AddMemoryCache();
 builder.Services.AddSingleton<IAppCacheService, AppCacheService>();
+builder.Services.AddSingleton<ITotpService, TotpService>();
+builder.Services.AddScoped<ISecurityAuditService, SecurityAuditService>();
+builder.Services.AddScoped<UserSessionService>();
 
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
 builder.Services.AddProblemDetails();
@@ -130,6 +159,14 @@ var startupLog = app.Services.GetService<ILogWriter>();
 startupLog?.Information("QLStudy backend started", app.Environment.EnvironmentName, "Program");
 app.Lifetime.ApplicationStopped.Register(Log.CloseAndFlush);
 
+var hasHttpsPort = builder.Configuration.GetValue<int?>("ASPNETCORE_HTTPS_PORT") is not null
+    || builder.Configuration.GetValue<int?>("HTTPS_PORT") is not null;
+
+if (trustForwardedHeaders)
+{
+    app.UseForwardedHeaders();
+}
+
 app.UseExceptionHandler();
 app.UseResponseCompression();
 
@@ -137,7 +174,7 @@ if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
 }
-else
+else if (hasHttpsPort)
 {
     app.UseHttpsRedirection();
 }
@@ -146,6 +183,7 @@ app.UseCors("AllowAngular");
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseMiddleware<TenantMiddleware>();
+app.UseMiddleware<SecurityEnforcementMiddleware>();
 
 app.Use(async (context, next) =>
 {
@@ -161,6 +199,18 @@ app.Use(async (context, next) =>
 });
 
 app.UseAuthorization();
+app.MapGet("/api/health/ready", async (QLStudyDbContext dbContext, CancellationToken cancellationToken) =>
+{
+    var canConnect = await dbContext.Database.CanConnectAsync(cancellationToken);
+    if (!canConnect)
+    {
+        return Results.Json(
+            new { status = "unready" },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    return Results.Ok(new { status = "ready" });
+}).AllowAnonymous();
 app.MapControllers();
 
 InitializeDatabase(app, provider);

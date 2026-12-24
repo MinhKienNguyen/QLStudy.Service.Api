@@ -13,6 +13,7 @@ public class Center
     public string UiTemplate { get; set; } = UiTemplateDefaults.Template;
     public string UiColorMode { get; set; } = UiTemplateDefaults.ColorMode;
     public string UiAccentTheme { get; set; } = UiTemplateDefaults.AccentTheme;
+    public string? UiBackgroundColor { get; set; }
     public string? Domain { get; set; }
     public string Status { get; set; } = EntityStatuses.Active;
     public string? BankName { get; set; }

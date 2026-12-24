@@ -6,6 +6,8 @@ using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 using QLStudy.Infrastructure.Data;
 using QLStudy.Service.Api.Authentication;
+using QLStudy.Service.Api.Services.Centers;
+using QLStudy.Service.Api.Services.Security;
 using QLStudy.Service.Api.Services.Semesters;
 
 namespace QLStudy.API.Controllers;
@@ -17,11 +19,16 @@ public class SemestersController : BaseApiController
 {
     private static readonly string[] OrderedDayCodes = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"];
     private readonly IAppCacheService _appCache;
+    private readonly ISecurityAuditService _auditService;
 
-    public SemestersController(QLStudyDbContext context, IAppCacheService appCache)
+    public SemestersController(
+        QLStudyDbContext context,
+        IAppCacheService appCache,
+        ISecurityAuditService auditService)
         : base(context)
     {
         _appCache = appCache;
+        _auditService = auditService;
     }
 
     [HttpGet]
@@ -31,6 +38,107 @@ public class SemestersController : BaseApiController
             .AsNoTracking()
             .OrderBy(s => s.Id)
             .ToListAsync(cancellationToken);
+    }
+
+    [Authorize(Roles = UserRoles.Manager)]
+    [HttpPost]
+    public async Task<IActionResult> CreateSemester(
+        [FromBody] CreateSemesterRequest request,
+        CancellationToken cancellationToken)
+    {
+        var userCtx = GetCurrentUserContext();
+        if (userCtx == null)
+        {
+            return Unauthorized();
+        }
+
+        var (semester, error) = await CenterProvisioningService.CreateSemesterWithPeriodsAsync(
+            Context,
+            userCtx.CenterId,
+            request,
+            cancellationToken);
+
+        if (error != null || semester == null)
+        {
+            return BadRequest(new { message = error ?? "Không thể tạo Học kỳ mới." });
+        }
+
+        await _auditService.RecordAsync(
+            new AuditEventPayload(
+                SecurityAuditEvents.SemesterCreated,
+                $"Tạo Học kỳ mới '{semester.Name}' ({request.MonthCount} tháng, Bắt đầu T{request.StartMonth}/{request.StartYear}).",
+                AuditSeverities.Info,
+                semester.Name),
+            cancellationToken);
+
+        return Ok(semester);
+    }
+
+    [Authorize(Roles = UserRoles.Manager)]
+    [HttpPut("{id:int}/activate")]
+    public async Task<IActionResult> SetActiveSemester(int id, CancellationToken cancellationToken)
+    {
+        var allSemesters = await Context.Semesters.ToListAsync(cancellationToken);
+        var target = allSemesters.FirstOrDefault(s => s.Id == id);
+        if (target == null)
+        {
+            return NotFound(new { message = "Không tìm thấy Học kỳ." });
+        }
+
+        foreach (var sem in allSemesters)
+        {
+            sem.IsActive = sem.Id == id;
+        }
+
+        await Context.SaveChangesAsync(cancellationToken);
+        return Ok(new { message = $"Đã đặt '{target.Name}' làm học kỳ mặc định." });
+    }
+
+    [Authorize(Roles = UserRoles.Manager)]
+    [HttpDelete("{id:int}")]
+    public async Task<IActionResult> DeleteSemester(int id, CancellationToken cancellationToken)
+    {
+        var semester = await Context.Semesters.FirstOrDefaultAsync(s => s.Id == id, cancellationToken);
+        if (semester == null)
+        {
+            return NotFound(new { message = "Không tìm thấy Học kỳ." });
+        }
+
+        var totalCount = await Context.Semesters.AsNoTracking().CountAsync(cancellationToken);
+        if (totalCount <= 1)
+        {
+            return BadRequest(new { message = "Trung tâm cần giữ lại ít nhất 1 học kỳ hoạt động." });
+        }
+
+        var hasClasses = await Context.Classes.AsNoTracking().AnyAsync(c => c.SemesterId == id, cancellationToken);
+        if (hasClasses)
+        {
+            return BadRequest(new { message = "Không thể xóa Học kỳ đã có lớp học. Vui lòng xóa lớp trước." });
+        }
+
+        var periods = await Context.TuitionPeriods
+            .Where(p => p.SemesterId == id)
+            .ToListAsync(cancellationToken);
+        if (periods.Count > 0)
+        {
+            Context.TuitionPeriods.RemoveRange(periods);
+        }
+
+        Context.Semesters.Remove(semester);
+        if (semester.IsActive)
+        {
+            var nextActive = await Context.Semesters
+                .Where(s => s.Id != id)
+                .OrderByDescending(s => s.Id)
+                .FirstOrDefaultAsync(cancellationToken);
+            if (nextActive != null)
+            {
+                nextActive.IsActive = true;
+            }
+        }
+
+        await Context.SaveChangesAsync(cancellationToken);
+        return NoContent();
     }
 
     [RequireScreenPermission(ScreenKeys.Dashboard)]

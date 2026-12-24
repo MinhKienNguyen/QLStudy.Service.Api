@@ -24,7 +24,9 @@ public static class DatabaseSchemaBootstrap
         "StudentPenalties",
         "StudentScores",
         "Announcements",
-        "PayOSTransactions"
+        "PayOSTransactions",
+        "UserSessions",
+        "SecurityAuditLogs"
     ];
 
     public static void EnsureInitialized(QLStudyDbContext context, string provider)
@@ -47,6 +49,8 @@ public static class DatabaseSchemaBootstrap
         EnsureStudentClassEnrollmentsTable(context, isPostgres);
         EnsureAnnouncementsTable(context, isPostgres);
         EnsurePayOSTransactionsTable(context, isPostgres);
+        EnsureUserSessionsTable(context, isPostgres);
+        EnsureSecurityAuditLogsTable(context, isPostgres);
         EnsureTenantColumnsAndIndexes(context, isPostgres);
         EnsurePerformanceIndexes(context, isPostgres);
     }
@@ -76,6 +80,7 @@ public static class DatabaseSchemaBootstrap
                 ALTER TABLE "Centers" ADD COLUMN IF NOT EXISTS "UiTemplate" text NOT NULL DEFAULT 'modern-glass';
                 ALTER TABLE "Centers" ADD COLUMN IF NOT EXISTS "UiColorMode" text NOT NULL DEFAULT 'dark';
                 ALTER TABLE "Centers" ADD COLUMN IF NOT EXISTS "UiAccentTheme" text NOT NULL DEFAULT 'indigo';
+                ALTER TABLE "Centers" ADD COLUMN IF NOT EXISTS "UiBackgroundColor" text NULL;
                 ALTER TABLE "Centers" ADD COLUMN IF NOT EXISTS "PaymentQrCode" text NULL;
                 ALTER TABLE "Centers" ADD COLUMN IF NOT EXISTS "BankAccountNumber" text NULL;
                 ALTER TABLE "Centers" ADD COLUMN IF NOT EXISTS "BankName" text NULL;
@@ -125,6 +130,7 @@ public static class DatabaseSchemaBootstrap
         EnsureSqliteColumn(context, "Centers", "UiTemplate", "TEXT NOT NULL DEFAULT 'modern-glass'");
         EnsureSqliteColumn(context, "Centers", "UiColorMode", "TEXT NOT NULL DEFAULT 'dark'");
         EnsureSqliteColumn(context, "Centers", "UiAccentTheme", "TEXT NOT NULL DEFAULT 'indigo'");
+        EnsureSqliteColumn(context, "Centers", "UiBackgroundColor", "TEXT NULL");
         EnsureSqliteColumn(context, "Centers", "PaymentQrCode", "TEXT NULL");
         EnsureSqliteColumn(context, "Centers", "BankAccountNumber", "TEXT NULL");
         EnsureSqliteColumn(context, "Centers", "BankName", "TEXT NULL");
@@ -153,9 +159,23 @@ public static class DatabaseSchemaBootstrap
                 ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "TokenVersion" integer NOT NULL DEFAULT 1;
                 ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "RefreshTokenHash" text NULL;
                 ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "RefreshTokenExpiresAt" timestamp with time zone NULL;
+                ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "MustChangePassword" boolean NOT NULL DEFAULT FALSE;
+                ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "FailedLoginCount" integer NOT NULL DEFAULT 0;
+                ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "LockoutEndAt" timestamp with time zone NULL;
+                ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "TwoFactorEnabled" boolean NOT NULL DEFAULT FALSE;
+                ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "TwoFactorSecret" text NULL;
+                ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "TwoFactorRecoveryCodesHash" text NULL;
+                ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS "IsSuperAdmin" boolean NOT NULL DEFAULT FALSE;
+                CREATE INDEX IF NOT EXISTS "IX_Users_Id" ON "Users" ("Id");
                 CREATE INDEX IF NOT EXISTS "IX_Users_RefreshTokenHash"
                     ON "Users" ("RefreshTokenHash")
                     WHERE "RefreshTokenHash" IS NOT NULL;
+
+                UPDATE "Users"
+                SET "IsSuperAdmin" = FALSE
+                WHERE "Email" = 'admin@qlstudy.com'
+                  AND "Role" = 'Manager'
+                  AND "IsSuperAdmin" = TRUE;
                 """);
             return;
         }
@@ -163,8 +183,22 @@ public static class DatabaseSchemaBootstrap
         EnsureSqliteColumn(context, "Users", "TokenVersion", "INTEGER NOT NULL DEFAULT 1");
         EnsureSqliteColumn(context, "Users", "RefreshTokenHash", "TEXT NULL");
         EnsureSqliteColumn(context, "Users", "RefreshTokenExpiresAt", "TEXT NULL");
+        EnsureSqliteColumn(context, "Users", "MustChangePassword", "INTEGER NOT NULL DEFAULT 0");
+        EnsureSqliteColumn(context, "Users", "FailedLoginCount", "INTEGER NOT NULL DEFAULT 0");
+        EnsureSqliteColumn(context, "Users", "LockoutEndAt", "TEXT NULL");
+        EnsureSqliteColumn(context, "Users", "TwoFactorEnabled", "INTEGER NOT NULL DEFAULT 0");
+        EnsureSqliteColumn(context, "Users", "TwoFactorSecret", "TEXT NULL");
+        EnsureSqliteColumn(context, "Users", "TwoFactorRecoveryCodesHash", "TEXT NULL");
+        EnsureSqliteColumn(context, "Users", "IsSuperAdmin", "INTEGER NOT NULL DEFAULT 0");
         context.Database.ExecuteSqlRaw(
             """CREATE INDEX IF NOT EXISTS "IX_Users_RefreshTokenHash" ON "Users" ("RefreshTokenHash");""");
+        context.Database.ExecuteSqlRaw("""
+            UPDATE "Users"
+            SET "IsSuperAdmin" = 0
+            WHERE "Email" = 'admin@qlstudy.com'
+              AND "Role" = 'Manager'
+              AND "IsSuperAdmin" = 1;
+            """);
     }
 
     private static void EnsurePaidAtColumn(QLStudyDbContext context, bool isPostgres)
@@ -513,6 +547,96 @@ public static class DatabaseSchemaBootstrap
             """);
     }
 
+    private static void EnsureUserSessionsTable(QLStudyDbContext context, bool isPostgres)
+    {
+        if (isPostgres)
+        {
+            context.Database.ExecuteSqlRaw("""
+                CREATE TABLE IF NOT EXISTS "UserSessions" (
+                    "Id" integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                    "CenterId" integer NOT NULL DEFAULT 1,
+                    "UserId" integer NOT NULL,
+                    "SessionKey" text NOT NULL,
+                    "TokenFamily" text NOT NULL,
+                    "RefreshTokenHash" text NOT NULL,
+                    "PreviousRefreshTokenHash" text NULL,
+                    "RotatedAt" timestamp with time zone NULL,
+                    "DeviceName" text NOT NULL DEFAULT '',
+                    "IpAddress" text NOT NULL DEFAULT '',
+                    "CreatedAt" timestamp with time zone NOT NULL DEFAULT NOW(),
+                    "LastActiveAt" timestamp with time zone NOT NULL DEFAULT NOW(),
+                    "ExpiresAt" timestamp with time zone NOT NULL,
+                    "IsRevoked" boolean NOT NULL DEFAULT FALSE,
+                    "RevokedReason" text NULL
+                );
+                """);
+            return;
+        }
+
+        context.Database.ExecuteSqlRaw("""
+            CREATE TABLE IF NOT EXISTS "UserSessions" (
+                "Id" INTEGER NOT NULL CONSTRAINT "PK_UserSessions" PRIMARY KEY AUTOINCREMENT,
+                "CenterId" INTEGER NOT NULL DEFAULT 1,
+                "UserId" INTEGER NOT NULL,
+                "SessionKey" TEXT NOT NULL,
+                "TokenFamily" TEXT NOT NULL,
+                "RefreshTokenHash" TEXT NOT NULL,
+                "PreviousRefreshTokenHash" TEXT NULL,
+                "RotatedAt" TEXT NULL,
+                "DeviceName" TEXT NOT NULL DEFAULT '',
+                "IpAddress" TEXT NOT NULL DEFAULT '',
+                "CreatedAt" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                "LastActiveAt" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                "ExpiresAt" TEXT NOT NULL,
+                "IsRevoked" INTEGER NOT NULL DEFAULT 0,
+                "RevokedReason" TEXT NULL,
+                CONSTRAINT "FK_UserSessions_Users_UserId"
+                    FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE
+            );
+            """);
+    }
+
+    private static void EnsureSecurityAuditLogsTable(QLStudyDbContext context, bool isPostgres)
+    {
+        if (isPostgres)
+        {
+            context.Database.ExecuteSqlRaw("""
+                CREATE TABLE IF NOT EXISTS "SecurityAuditLogs" (
+                    "Id" integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                    "CenterId" integer NOT NULL DEFAULT 1,
+                    "ActorUserId" integer NULL,
+                    "ActorName" text NOT NULL DEFAULT '',
+                    "ActorRole" text NOT NULL DEFAULT '',
+                    "EventType" text NOT NULL,
+                    "Severity" text NOT NULL DEFAULT 'Info',
+                    "TargetDisplay" text NULL,
+                    "Description" text NOT NULL DEFAULT '',
+                    "IpAddress" text NULL,
+                    "DeviceInfo" text NULL,
+                    "CreatedAt" timestamp with time zone NOT NULL DEFAULT NOW()
+                );
+                """);
+            return;
+        }
+
+        context.Database.ExecuteSqlRaw("""
+            CREATE TABLE IF NOT EXISTS "SecurityAuditLogs" (
+                "Id" INTEGER NOT NULL CONSTRAINT "PK_SecurityAuditLogs" PRIMARY KEY AUTOINCREMENT,
+                "CenterId" INTEGER NOT NULL DEFAULT 1,
+                "ActorUserId" INTEGER NULL,
+                "ActorName" TEXT NOT NULL DEFAULT '',
+                "ActorRole" TEXT NOT NULL DEFAULT '',
+                "EventType" TEXT NOT NULL,
+                "Severity" TEXT NOT NULL DEFAULT 'Info',
+                "TargetDisplay" TEXT NULL,
+                "Description" TEXT NOT NULL DEFAULT '',
+                "IpAddress" TEXT NULL,
+                "DeviceInfo" TEXT NULL,
+                "CreatedAt" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """);
+    }
+
     private static void EnsureTenantColumnsAndIndexes(QLStudyDbContext context, bool isPostgres)
     {
         foreach (var table in TenantScopedTables)
@@ -538,6 +662,13 @@ public static class DatabaseSchemaBootstrap
         var indexStatements = new[]
         {
             """CREATE INDEX IF NOT EXISTS "IX_Users_CenterId_Email" ON "Users" ("CenterId", "Email");""",
+            """CREATE INDEX IF NOT EXISTS "IX_Users_CenterId_Phone" ON "Users" ("CenterId", "PhoneNumber");""",
+            """CREATE UNIQUE INDEX IF NOT EXISTS "IX_UserSessions_SessionKey" ON "UserSessions" ("SessionKey");""",
+            """CREATE INDEX IF NOT EXISTS "IX_UserSessions_RefreshHash" ON "UserSessions" ("RefreshTokenHash");""",
+            """CREATE INDEX IF NOT EXISTS "IX_UserSessions_PrevRefreshHash" ON "UserSessions" ("PreviousRefreshTokenHash");""",
+            """CREATE INDEX IF NOT EXISTS "IX_UserSessions_User_Revoked" ON "UserSessions" ("UserId", "IsRevoked");""",
+            """CREATE INDEX IF NOT EXISTS "IX_SecurityAuditLogs_Center_Created" ON "SecurityAuditLogs" ("CenterId", "CreatedAt");""",
+            """CREATE INDEX IF NOT EXISTS "IX_SecurityAuditLogs_Center_Severity" ON "SecurityAuditLogs" ("CenterId", "Severity");""",
             """CREATE INDEX IF NOT EXISTS "IX_Classes_Center_Semester" ON "Classes" ("CenterId", "SemesterId");""",
             """CREATE INDEX IF NOT EXISTS "IX_Attendances_Center_Class_Date" ON "Attendances" ("CenterId", "ClassId", "Date");""",
             """CREATE INDEX IF NOT EXISTS "IX_Attendances_ClassId_Date" ON "Attendances" ("ClassId", "Date");""",

@@ -6,7 +6,9 @@ using QLStudy.Application.Common.Caching;
 using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 using QLStudy.Infrastructure.Data;
+using QLStudy.Infrastructure.Identity;
 using QLStudy.Service.Api.Authentication;
+using QLStudy.Service.Api.Services.Security;
 
 namespace QLStudy.API.Controllers;
 
@@ -18,11 +20,19 @@ public class UsersController : BaseApiController
 {
     private readonly PasswordHasher<User> _passwordHasher = new();
     private readonly IAppCacheService _appCache;
+    private readonly UserSessionService _sessionService;
+    private readonly ISecurityAuditService _auditService;
 
-    public UsersController(QLStudyDbContext context, IAppCacheService appCache)
+    public UsersController(
+        QLStudyDbContext context,
+        IAppCacheService appCache,
+        UserSessionService sessionService,
+        ISecurityAuditService auditService)
         : base(context)
     {
         _appCache = appCache;
+        _sessionService = sessionService;
+        _auditService = auditService;
     }
 
     public sealed class UserDto
@@ -34,6 +44,7 @@ public class UsersController : BaseApiController
         public string? Password { get; set; }
         public string Role { get; set; } = UserRoles.Teacher;
         public string Status { get; set; } = EntityStatuses.Active;
+        public bool? MustChangePassword { get; set; }
         public List<int> SubjectIds { get; set; } = [];
         public int? StudentId { get; set; }
         public List<int> AssociatedStudentIds { get; set; } = [];
@@ -49,8 +60,10 @@ public class UsersController : BaseApiController
     [HttpGet]
     public async Task<IActionResult> GetUsers(CancellationToken cancellationToken)
     {
+        var now = DateTime.UtcNow;
         var users = await Context.Users
             .AsNoTracking()
+            .Where(u => u.Role != UserRoles.SystemAdmin && !u.IsSuperAdmin)
             .OrderBy(u => u.FullName)
             .Select(u => new
             {
@@ -60,6 +73,12 @@ public class UsersController : BaseApiController
                 u.PhoneNumber,
                 u.Role,
                 u.Status,
+                u.MustChangePassword,
+                u.TwoFactorEnabled,
+                u.FailedLoginCount,
+                u.LockoutEndAt,
+                IsLockedOut = u.LockoutEndAt != null && u.LockoutEndAt > now,
+                ActiveSessionCount = u.Sessions.Count(s => !s.IsRevoked && s.ExpiresAt > now),
                 SubjectIds = u.UserSubjects.Select(us => us.SubjectId).ToList(),
                 Subjects = u.UserSubjects
                     .Where(us => us.Subject != null)
@@ -80,7 +99,7 @@ public class UsersController : BaseApiController
     {
         var user = await Context.Users
             .AsNoTracking()
-            .Where(u => u.Id == id)
+            .Where(u => u.Id == id && u.Role != UserRoles.SystemAdmin && !u.IsSuperAdmin)
             .Select(u => new
             {
                 u.Id,
@@ -89,6 +108,8 @@ public class UsersController : BaseApiController
                 u.PhoneNumber,
                 u.Role,
                 u.Status,
+                u.MustChangePassword,
+                u.TwoFactorEnabled,
                 u.StudentId,
                 AssociatedStudentIds = u.AssociatedStudents.Select(s => s.Id).ToList(),
                 SubjectIds = u.UserSubjects.Select(us => us.SubjectId).ToList()
@@ -107,31 +128,52 @@ public class UsersController : BaseApiController
             return BadRequest(new { message = validationError });
         }
 
-        var cleanEmail = dto.Email.Trim();
+        if (!UserRoles.IsManagerAssignable(dto.Role))
+        {
+            return ForbiddenMessage(
+                "Quản lý trung tâm chỉ được tạo tài khoản Giáo viên, Học sinh hoặc Phụ huynh. "
+                + "Tài khoản Quản lý / IT Admin do Quản trị Hệ thống cấp phát.");
+        }
+
+        var cleanEmail = dto.Email.Trim().ToLowerInvariant();
         if (await Context.Users.AsNoTracking().AnyAsync(u => u.Email == cleanEmail, cancellationToken))
         {
             return BadRequest(new { message = "Email này đã được sử dụng trong trung tâm." });
+        }
+
+        var normalizedPhone = PhoneAndClientHelper.NormalizePhone(dto.PhoneNumber);
+        if (!string.IsNullOrEmpty(normalizedPhone)
+            && await Context.Users.AsNoTracking().AnyAsync(u => u.PhoneNumber == normalizedPhone, cancellationToken))
+        {
+            return BadRequest(new { message = "Số điện thoại này đã được gắn với một tài khoản khác." });
         }
 
         var user = new User
         {
             FullName = dto.FullName.Trim(),
             Email = cleanEmail,
-            PhoneNumber = dto.PhoneNumber?.Trim() ?? string.Empty,
+            PhoneNumber = normalizedPhone,
             Role = dto.Role,
             Status = NormalizeStatus(dto.Status),
+            MustChangePassword = dto.MustChangePassword ?? true,
             TokenVersion = 1
         };
 
         await BindStudentLinksAsync(user, dto, cancellationToken);
 
-        var rawPassword = string.IsNullOrWhiteSpace(dto.Password) ? "123456" : dto.Password;
+        var rawPassword = string.IsNullOrWhiteSpace(dto.Password) ? "123456" : dto.Password.Trim();
         user.PasswordHash = _passwordHasher.HashPassword(user, rawPassword);
 
         Context.Users.Add(user);
-        await Context.SaveChangesAsync(cancellationToken);
+        _auditService.Enqueue(new AuditEventPayload(
+            SecurityAuditEvents.UserCreated,
+            $"Tạo tài khoản mới '{user.FullName}' (Vai trò: {user.Role}, Đổi MK lần đầu: {user.MustChangePassword}).",
+            AuditSeverities.Info,
+            user.Email));
 
+        await Context.SaveChangesAsync(cancellationToken);
         await ReplaceTeacherSubjectsAsync(user.Id, dto, cancellationToken);
+
         return CreatedAtAction(nameof(GetUser), new { id = user.Id }, new { id = user.Id });
     }
 
@@ -157,33 +199,66 @@ public class UsersController : BaseApiController
             .Include(u => u.AssociatedStudents)
             .FirstOrDefaultAsync(u => u.Id == id, cancellationToken);
 
-        if (user == null)
+        if (user == null || user.Role == UserRoles.SystemAdmin || user.IsSuperAdmin)
         {
             return NotFound();
         }
 
-        var cleanEmail = dto.Email.Trim();
+        if (user.Role == UserRoles.Manager)
+        {
+            return ForbiddenMessage(
+                "Tài khoản Quản lý Trung tâm do IT Admin quản lý. "
+                + "Vui lòng dùng mục Bảo mật Tài khoản để tự đổi mật khẩu.");
+        }
+
+        if (!UserRoles.IsManagerAssignable(dto.Role))
+        {
+            return ForbiddenMessage("Quản lý trung tâm chỉ được phân vai trò Giáo viên, Học sinh hoặc Phụ huynh.");
+        }
+
+        var cleanEmail = dto.Email.Trim().ToLowerInvariant();
         if (await Context.Users.AsNoTracking().AnyAsync(u => u.Email == cleanEmail && u.Id != id, cancellationToken))
         {
             return BadRequest(new { message = "Email này đã được sử dụng bởi tài khoản khác." });
         }
 
+        var normalizedPhone = PhoneAndClientHelper.NormalizePhone(dto.PhoneNumber);
+        if (!string.IsNullOrEmpty(normalizedPhone)
+            && await Context.Users.AsNoTracking().AnyAsync(
+                u => u.PhoneNumber == normalizedPhone && u.Id != id,
+                cancellationToken))
+        {
+            return BadRequest(new { message = "Số điện thoại này đã được sử dụng bởi tài khoản khác." });
+        }
+
         var nextStatus = NormalizeStatus(dto.Status);
+        var hasPasswordReset = !string.IsNullOrWhiteSpace(dto.Password);
         var shouldRevokeSessions = user.Role != dto.Role
             || nextStatus != EntityStatuses.Active
-            || !string.IsNullOrWhiteSpace(dto.Password);
+            || hasPasswordReset;
 
         user.FullName = dto.FullName.Trim();
         user.Email = cleanEmail;
-        user.PhoneNumber = dto.PhoneNumber?.Trim() ?? string.Empty;
+        user.PhoneNumber = normalizedPhone;
         user.Role = dto.Role;
         user.Status = nextStatus;
 
+        if (dto.MustChangePassword.HasValue)
+        {
+            user.MustChangePassword = dto.MustChangePassword.Value;
+        }
+        else if (hasPasswordReset)
+        {
+            user.MustChangePassword = true;
+        }
+
         await BindStudentLinksAsync(user, dto, cancellationToken);
 
-        if (!string.IsNullOrWhiteSpace(dto.Password))
+        if (hasPasswordReset)
         {
-            user.PasswordHash = _passwordHasher.HashPassword(user, dto.Password);
+            user.PasswordHash = _passwordHasher.HashPassword(user, dto.Password!.Trim());
+            user.FailedLoginCount = 0;
+            user.LockoutEndAt = null;
         }
 
         if (shouldRevokeSessions)
@@ -191,15 +266,95 @@ public class UsersController : BaseApiController
             user.TokenVersion = Math.Max(1, user.TokenVersion) + 1;
             user.RefreshTokenHash = null;
             user.RefreshTokenExpiresAt = null;
+            await _sessionService.RevokeAllUserSessionsAsync(
+                user.Id,
+                "Quản lý cập nhật quyền/trạng thái hoặc cấp lại mật khẩu",
+                cancellationToken);
         }
 
         Context.UserSubjects.RemoveRange(user.UserSubjects);
-        await Context.SaveChangesAsync(cancellationToken);
+        _auditService.Enqueue(new AuditEventPayload(
+            SecurityAuditEvents.UserUpdated,
+            hasPasswordReset
+                ? $"Cập nhật thông tin & cấp lại mật khẩu cho '{user.FullName}' ({user.Role})."
+                : $"Cập nhật thông tin tài khoản '{user.FullName}' (Trạng thái: {user.Status}, Vai trò: {user.Role}).",
+            hasPasswordReset || nextStatus == EntityStatuses.Locked ? AuditSeverities.Warning : AuditSeverities.Info,
+            user.Email));
 
+        await Context.SaveChangesAsync(cancellationToken);
         await ReplaceTeacherSubjectsAsync(user.Id, dto, cancellationToken);
         _appCache.InvalidateUser(user.Id);
 
         return NoContent();
+    }
+
+    [HttpPost("{id:int}/unlock")]
+    public async Task<IActionResult> UnlockUser(int id, CancellationToken cancellationToken)
+    {
+        var user = await Context.Users.FirstOrDefaultAsync(
+            u => u.Id == id && u.Role != UserRoles.SystemAdmin && !u.IsSuperAdmin,
+            cancellationToken);
+        if (user == null)
+        {
+            return NotFound();
+        }
+
+        if (user.Role == UserRoles.Manager)
+        {
+            return ForbiddenMessage("Vui lòng liên hệ IT Admin để mở khóa tài khoản Quản lý Trung tâm.");
+        }
+
+        user.FailedLoginCount = 0;
+        user.LockoutEndAt = null;
+        if (user.Status == EntityStatuses.Locked)
+        {
+            user.Status = EntityStatuses.Active;
+        }
+
+        _auditService.Enqueue(new AuditEventPayload(
+            SecurityAuditEvents.AccountUnlocked,
+            $"Quản lý mở khóa đăng nhập cho tài khoản '{user.FullName}'.",
+            AuditSeverities.Info,
+            user.Email));
+
+        await Context.SaveChangesAsync(cancellationToken);
+        _appCache.InvalidateUser(user.Id);
+        return Ok(new { message = $"Đã mở khóa tài khoản '{user.FullName}'." });
+    }
+
+    [HttpPost("{id:int}/reset-2fa")]
+    public async Task<IActionResult> ResetUserTwoFactor(int id, CancellationToken cancellationToken)
+    {
+        var user = await Context.Users.FirstOrDefaultAsync(
+            u => u.Id == id && u.Role != UserRoles.SystemAdmin && !u.IsSuperAdmin,
+            cancellationToken);
+        if (user == null)
+        {
+            return NotFound();
+        }
+
+        if (user.Role == UserRoles.Manager)
+        {
+            return ForbiddenMessage("Vui lòng liên hệ IT Admin để đặt lại 2FA cho tài khoản Quản lý Trung tâm.");
+        }
+
+        user.TwoFactorEnabled = false;
+        user.TwoFactorSecret = null;
+        user.TwoFactorRecoveryCodesHash = null;
+        user.TokenVersion = Math.Max(1, user.TokenVersion) + 1;
+
+        await _sessionService.RevokeAllUserSessionsAsync(user.Id, "Quản lý đặt lại cấu hình 2FA", cancellationToken);
+
+        _auditService.Enqueue(new AuditEventPayload(
+            SecurityAuditEvents.TwoFactorResetByManager,
+            $"Quản lý gỡ bỏ xác thực 2 lớp (2FA) cho tài khoản '{user.FullName}'.",
+            AuditSeverities.Critical,
+            user.Email));
+
+        await Context.SaveChangesAsync(cancellationToken);
+        _appCache.InvalidateUser(user.Id);
+
+        return Ok(new { message = $"Đã đặt lại xác thực 2 lớp cho '{user.FullName}'." });
     }
 
     [HttpDelete("{id:int}")]
@@ -211,10 +366,31 @@ public class UsersController : BaseApiController
             return BadRequest(new { message = "Bạn không thể tự xóa hoặc khóa tài khoản của chính mình." });
         }
 
-        var user = await Context.Users.FirstOrDefaultAsync(u => u.Id == id, cancellationToken);
+        var user = await Context.Users.FirstOrDefaultAsync(
+            u => u.Id == id && u.Role != UserRoles.SystemAdmin && !u.IsSuperAdmin,
+            cancellationToken);
         if (user == null)
         {
             return NotFound();
+        }
+
+        if (user.Role == UserRoles.Manager)
+        {
+            return ForbiddenMessage("Quản lý trung tâm không thể xóa tài khoản Quản lý. Vui lòng liên hệ IT Admin.");
+        }
+
+        _auditService.Enqueue(new AuditEventPayload(
+            SecurityAuditEvents.UserDeleted,
+            $"Xóa tài khoản '{user.FullName}' (Vai trò: {user.Role}).",
+            AuditSeverities.Critical,
+            user.Email));
+
+        var userSessions = await Context.UserSessions
+            .Where(s => s.UserId == id)
+            .ToListAsync(cancellationToken);
+        if (userSessions.Count > 0)
+        {
+            Context.UserSessions.RemoveRange(userSessions);
         }
 
         Context.Users.Remove(user);
@@ -271,12 +447,60 @@ public class UsersController : BaseApiController
             }
         }
 
+        _auditService.Enqueue(new AuditEventPayload(
+            SecurityAuditEvents.PermissionsUpdated,
+            "Cập nhật ma trận phân quyền truy cập màn hình của Trung tâm.",
+            AuditSeverities.Warning,
+            "ScreenPermissions"));
+
         await Context.SaveChangesAsync(cancellationToken);
 
         var centerId = GetCurrentUserContext()?.CenterId ?? CurrentTenant.CenterId;
         _appCache.InvalidatePermissions(centerId);
 
         return NoContent();
+    }
+
+    [HttpGet("audit-logs")]
+    public async Task<IActionResult> GetSecurityAuditLogs(
+        [FromQuery] string? severity = null,
+        [FromQuery] string? eventType = null,
+        [FromQuery] string? search = null,
+        [FromQuery] int limit = 120,
+        CancellationToken cancellationToken = default)
+    {
+        var safeLimit = Math.Clamp(limit, 20, 300);
+        IQueryable<SecurityAuditLog> query = Context.SecurityAuditLogs.AsNoTracking();
+
+        if (!string.IsNullOrWhiteSpace(severity) && !string.Equals(severity, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            var cleanSeverity = severity.Trim();
+            query = query.Where(l => l.Severity == cleanSeverity);
+        }
+
+        if (!string.IsNullOrWhiteSpace(eventType) && !string.Equals(eventType, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            var cleanEvent = eventType.Trim();
+            query = query.Where(l => l.EventType == cleanEvent);
+        }
+
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var cleanSearch = search.Trim();
+            query = query.Where(l =>
+                l.ActorName.Contains(cleanSearch)
+                || l.Description.Contains(cleanSearch)
+                || (l.TargetDisplay != null && l.TargetDisplay.Contains(cleanSearch))
+                || (l.IpAddress != null && l.IpAddress.Contains(cleanSearch)));
+        }
+
+        var logs = await query
+            .OrderByDescending(l => l.CreatedAt)
+            .ThenByDescending(l => l.Id)
+            .Take(safeLimit)
+            .ToListAsync(cancellationToken);
+
+        return Ok(logs);
     }
 
     private static string? ValidateUserInput(UserDto dto)
@@ -294,6 +518,11 @@ public class UsersController : BaseApiController
         if (!UserRoles.IsValid(dto.Role))
         {
             return "Vai trò người dùng không hợp lệ.";
+        }
+
+        if (!string.IsNullOrWhiteSpace(dto.Password) && dto.Password.Trim().Length < 6)
+        {
+            return "Mật khẩu khởi tạo phải có ít nhất 6 ký tự.";
         }
 
         return null;

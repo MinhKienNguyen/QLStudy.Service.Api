@@ -38,6 +38,19 @@ public abstract class BaseApiController : ControllerBase
         return null;
     }
 
+    protected string? GetCurrentSessionKey()
+    {
+        if (HttpContext.Items.TryGetValue(
+                QlStudyJwtAuthenticationHandler.CurrentSessionKeyItemKey,
+                out var raw)
+            && raw is string sessionKey)
+        {
+            return sessionKey;
+        }
+
+        return null;
+    }
+
     protected Task<User?> GetCurrentUserAsync()
     {
         if (HttpContext.Items.TryGetValue(MappedUserItemKey, out var cached) && cached is User mappedUser)

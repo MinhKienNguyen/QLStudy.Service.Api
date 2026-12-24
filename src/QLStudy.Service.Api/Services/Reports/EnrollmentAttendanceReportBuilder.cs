@@ -39,6 +39,8 @@ public static class EnrollmentAttendanceReportBuilder
                         a.Date < scope.DateRangeEndExclusiveUtc)
             .ToListAsync();
 
+        var teacherNames = await SessionAuditReportBuilder.LoadTeacherNamesAsync(context);
+
         var enrollmentLookup = enrollments
             .GroupBy(e => (e.StudentId, e.ClassId))
             .ToDictionary(g => g.Key, g => g.ToList());
@@ -50,10 +52,19 @@ public static class EnrollmentAttendanceReportBuilder
             enrollments,
             enrollmentLookup);
 
+        var missedSessions = SessionAuditReportBuilder.BuildMissedSessions(
+            new SessionAuditReportBuilder.MissedSessionAuditInput(
+                scope,
+                studentClasses,
+                enrollmentLookup,
+                attendances,
+                teacherNames));
+
         var attendanceSection = BuildAttendanceAnalytics(
             scope.Classes,
             studentClasses,
-            attendances);
+            attendances,
+            missedSessions);
 
         return new
         {
@@ -271,7 +282,8 @@ public static class EnrollmentAttendanceReportBuilder
     private static object BuildAttendanceAnalytics(
         IReadOnlyList<Class> classes,
         IReadOnlyList<StudentClass> studentClasses,
-        IReadOnlyList<Attendance> attendances)
+        IReadOnlyList<Attendance> attendances,
+        object missedSessions)
     {
         int totalPresent = attendances.Count(a => a.Status == AttendanceStatuses.Present);
         int totalLate = attendances.Count(a => a.Status == AttendanceStatuses.Late);
@@ -282,7 +294,11 @@ public static class EnrollmentAttendanceReportBuilder
             ? Math.Round((decimal)(totalPresent + totalLate) / totalNormalRecords * 100m, 1)
             : 100m;
 
-        var classAttendance = BuildClassAttendanceRows(classes, attendances, out var totalTaughtSessions, out var totalOffSessions);
+        var classAttendance = BuildClassAttendanceRows(
+            classes,
+            attendances,
+            out var totalTaughtSessions,
+            out var totalOffSessions);
         var atRiskStudents = BuildAtRiskStudents(studentClasses, attendances);
 
         return new
@@ -298,7 +314,8 @@ public static class EnrollmentAttendanceReportBuilder
                 atRiskCount = atRiskStudents.Count
             },
             classAttendance,
-            atRiskStudents
+            atRiskStudents,
+            missedSessions
         };
     }
 
@@ -476,7 +493,8 @@ public static class EnrollmentAttendanceReportBuilder
                     atRiskCount = 0
                 },
                 classAttendance = Array.Empty<object>(),
-                atRiskStudents = Array.Empty<object>()
+                atRiskStudents = Array.Empty<object>(),
+                missedSessions = SessionAuditReportBuilder.BuildEmptyMissedSessions()
             }
         };
 }

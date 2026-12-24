@@ -17,10 +17,109 @@ namespace QLStudy.API.Controllers;
 public class ReportsController : BaseApiController
 {
     private const string SemesterNotFoundMessage = "Học kỳ không tồn tại.";
+    private const string UnassignedTeacherLabel = "Chưa phân công GV";
+    private const string UnassignedSubjectLabel = "Chưa gán môn";
 
     public ReportsController(QLStudyDbContext context)
         : base(context)
     {
+    }
+
+    public sealed class PaymentStatusQuery
+    {
+        public int SemesterId { get; set; }
+        public int PeriodId { get; set; }
+        public int? ClassId { get; set; }
+        public int? TeacherId { get; set; }
+        public int? SubjectId { get; set; }
+    }
+
+    [HttpGet("filter-options")]
+    public async Task<IActionResult> GetFilterOptions([FromQuery] int semesterId)
+    {
+        var user = await GetCurrentUserAsync();
+        if (user == null)
+        {
+            return Unauthorized();
+        }
+
+        if (!IsStaffUser(user))
+        {
+            return Forbid();
+        }
+
+        var semesterExists = await Context.Semesters.AsNoTracking().AnyAsync(s => s.Id == semesterId);
+        if (!semesterExists)
+        {
+            return NotFound(new { message = SemesterNotFoundMessage });
+        }
+
+        var periods = await Context.TuitionPeriods
+            .AsNoTracking()
+            .Where(p => p.SemesterId == semesterId)
+            .OrderBy(p => p.DisplayOrder)
+            .Select(p => new { p.Id, p.SemesterId, p.MonthName, p.DisplayOrder })
+            .ToListAsync();
+
+        var classesQuery = user.Role == UserRoles.Teacher
+            ? ScopeClassesForTeacher(Context.Classes.AsNoTracking(), user)
+            : Context.Classes.AsNoTracking().AsQueryable();
+
+        var scopedClasses = await classesQuery
+            .Where(c => c.SemesterId == semesterId)
+            .OrderBy(c => c.Name)
+            .ToListAsync();
+
+        var teacherLookup = await SessionAuditReportBuilder.LoadTeacherNamesAsync(Context);
+        var subjectLookup = await Context.Subjects
+            .AsNoTracking()
+            .Select(s => new { s.Id, s.Name })
+            .ToDictionaryAsync(s => s.Id, s => s.Name);
+
+        var classItems = scopedClasses
+            .Select(c => new
+            {
+                id = c.Id,
+                name = c.Name,
+                subjectId = c.SubjectId ?? 0,
+                subjectName = c.SubjectId.HasValue && subjectLookup.TryGetValue(c.SubjectId.Value, out var sub)
+                    ? sub
+                    : UnassignedSubjectLabel,
+                teacherId = c.TeacherId ?? 0,
+                teacherName = c.TeacherId.HasValue && teacherLookup.TryGetValue(c.TeacherId.Value, out var tName)
+                    ? tName
+                    : UnassignedTeacherLabel
+            })
+            .ToList();
+
+        var teacherOptions = classItems
+            .GroupBy(c => (c.teacherId, c.teacherName))
+            .Select(g => new { id = g.Key.teacherId, fullName = g.Key.teacherName })
+            .OrderBy(t => t.id == 0 ? 1 : 0)
+            .ThenBy(t => t.fullName)
+            .ToList();
+
+        var subjectOptions = classItems
+            .Where(c => c.subjectId > 0)
+            .GroupBy(c => (c.subjectId, c.subjectName))
+            .Select(g => new { id = g.Key.subjectId, name = g.Key.subjectName })
+            .OrderBy(s => s.name)
+            .ToList();
+
+        var canViewFinancials = user.Role == UserRoles.Manager;
+        var paymentBankInfo = canViewFinancials
+            ? await LoadCenterPaymentBankInfoAsync(user.CenterId)
+            : null;
+
+        return Ok(new
+        {
+            canViewFinancials,
+            periods,
+            classes = classItems,
+            teachers = teacherOptions,
+            subjects = subjectOptions,
+            paymentBankInfo
+        });
     }
 
     [HttpGet("semesters-summary")]
@@ -43,11 +142,9 @@ public class ReportsController : BaseApiController
             .Select(s => new { s.Id, s.Name })
             .ToListAsync();
 
-        var classesQuery = Context.Classes.AsNoTracking().AsQueryable();
-        if (user.Role == UserRoles.Teacher)
-        {
-            classesQuery = ScopeClassesForTeacher(classesQuery, user);
-        }
+        var classesQuery = user.Role == UserRoles.Teacher
+            ? ScopeClassesForTeacher(Context.Classes.AsNoTracking(), user)
+            : Context.Classes.AsNoTracking().AsQueryable();
 
         var scopedClasses = await classesQuery
             .Select(c => new { c.Id, c.SemesterId })
@@ -67,11 +164,7 @@ public class ReportsController : BaseApiController
         var summary = semesters
             .Select(sem =>
             {
-                var semClassIds = scopedClasses
-                    .Where(c => c.SemesterId == sem.Id)
-                    .Select(c => c.Id)
-                    .ToHashSet();
-
+                var semClassCount = scopedClasses.Count(c => c.SemesterId == sem.Id);
                 var distinctStudents = studentLinks
                     .Where(sc => classSemesterMap.TryGetValue(sc.ClassId, out var sId) && sId == sem.Id)
                     .Select(sc => sc.StudentId)
@@ -82,7 +175,7 @@ public class ReportsController : BaseApiController
                 {
                     semesterId = sem.Id,
                     semesterName = sem.Name,
-                    totalClasses = semClassIds.Count,
+                    totalClasses = semClassCount,
                     totalStudents = distinctStudents
                 };
             })
@@ -92,12 +185,9 @@ public class ReportsController : BaseApiController
     }
 
     [HttpGet("monthly-revenue")]
-    public async Task<IActionResult> GetMonthlyRevenue(
-        [FromQuery] int semesterId,
-        [FromQuery] int? fromPeriodId = null,
-        [FromQuery] int? toPeriodId = null)
+    public async Task<IActionResult> GetMonthlyRevenue([FromQuery] ReportQueryFilter filter)
     {
-        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(semesterId, fromPeriodId, toPeriodId);
+        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(filter, requireManager: true);
         if (errorResult != null || scope == null)
         {
             return errorResult ?? NotFound(new { message = SemesterNotFoundMessage });
@@ -126,12 +216,9 @@ public class ReportsController : BaseApiController
     }
 
     [HttpGet("class-revenue")]
-    public async Task<IActionResult> GetClassRevenue(
-        [FromQuery] int semesterId,
-        [FromQuery] int? fromPeriodId = null,
-        [FromQuery] int? toPeriodId = null)
+    public async Task<IActionResult> GetClassRevenue([FromQuery] ReportQueryFilter filter)
     {
-        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(semesterId, fromPeriodId, toPeriodId);
+        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(filter, requireManager: true);
         if (errorResult != null || scope == null)
         {
             return errorResult ?? NotFound(new { message = SemesterNotFoundMessage });
@@ -190,73 +277,84 @@ public class ReportsController : BaseApiController
         return Ok(result);
     }
 
-    [HttpGet("payment-status")]
-    public async Task<IActionResult> GetPaymentStatus([FromQuery] int semesterId, [FromQuery] int periodId)
+    [HttpGet("revenue-ledger")]
+    public async Task<IActionResult> GetRevenueLedger([FromQuery] ReportQueryFilter filter)
     {
-        var user = await GetCurrentUserAsync();
-        if (user == null)
+        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(filter, requireManager: true);
+        if (errorResult != null || scope == null)
         {
-            return Unauthorized();
+            return errorResult ?? NotFound(new { message = SemesterNotFoundMessage });
         }
 
-        if (!IsStaffUser(user))
+        var rows = await FinancialReportBuilder.BuildRevenueLedgerAsync(Context, scope);
+        return Ok(rows);
+    }
+
+    [HttpGet("payment-status")]
+    public async Task<IActionResult> GetPaymentStatus([FromQuery] PaymentStatusQuery query)
+    {
+        var filter = new ReportQueryFilter
         {
-            return Forbid();
+            SemesterId = query.SemesterId,
+            FromPeriodId = query.PeriodId,
+            ToPeriodId = query.PeriodId,
+            ClassId = query.ClassId,
+            TeacherId = query.TeacherId,
+            SubjectId = query.SubjectId
+        };
+
+        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(filter, requireManager: true);
+        if (errorResult != null || scope == null)
+        {
+            return errorResult ?? NotFound(new { message = SemesterNotFoundMessage });
         }
 
-        var period = await Context.TuitionPeriods.AsNoTracking().FirstOrDefaultAsync(p => p.Id == periodId);
-        if (period == null || period.SemesterId != semesterId)
+        var period = scope.AllPeriods.FirstOrDefault(p => p.Id == query.PeriodId);
+        if (period == null)
         {
             return BadRequest(new { message = "Kỳ thu hoặc học kỳ không hợp lệ." });
         }
 
-        var queryStudentClasses = Context.StudentClasses
+        if (scope.ClassIds.Count == 0)
+        {
+            return Ok(new
+            {
+                paid = Array.Empty<object>(),
+                partial = Array.Empty<object>(),
+                unpaid = Array.Empty<object>()
+            });
+        }
+
+        var studentClasses = await Context.StudentClasses
             .AsNoTracking()
             .Include(sc => sc.Student)
             .Include(sc => sc.Class)
-            .Where(sc => sc.Class != null && sc.Class.SemesterId == semesterId);
-
-        if (user.Role == UserRoles.Teacher)
-        {
-            var accessibleClassIds = await ScopeClassesForTeacher(Context.Classes, user)
-                .Select(c => c.Id)
-                .ToListAsync();
-
-            queryStudentClasses = queryStudentClasses.Where(sc => accessibleClassIds.Contains(sc.ClassId));
-        }
-
-        var studentClasses = await queryStudentClasses
+            .Where(sc => scope.ClassIds.Contains(sc.ClassId))
             .OrderBy(sc => sc.Class!.Name)
             .ThenBy(sc => sc.Student!.Name)
             .ToListAsync();
 
-        var allowedClassIds = studentClasses.Select(sc => sc.ClassId).Distinct().ToList();
         var allowedStudentIds = studentClasses.Select(sc => sc.StudentId).Distinct().ToList();
-
-        var enrollments = allowedClassIds.Count == 0
+        var enrollments = allowedStudentIds.Count == 0
             ? []
             : await Context.StudentClassEnrollments
                 .AsNoTracking()
-                .Where(e => allowedClassIds.Contains(e.ClassId) && allowedStudentIds.Contains(e.StudentId))
+                .Where(e => scope.ClassIds.Contains(e.ClassId) && allowedStudentIds.Contains(e.StudentId))
                 .ToListAsync();
 
         var enrollmentLookup = enrollments
             .GroupBy(e => (e.StudentId, e.ClassId))
             .ToDictionary(g => g.Key, g => g.ToList());
 
-        var payments = allowedClassIds.Count == 0
-            ? []
-            : await Context.TuitionPayments
-                .AsNoTracking()
-                .Where(p => p.TuitionPeriodId == periodId && allowedClassIds.Contains(p.ClassId))
-                .ToListAsync();
+        var payments = await Context.TuitionPayments
+            .AsNoTracking()
+            .Where(p => p.TuitionPeriodId == query.PeriodId && scope.ClassIds.Contains(p.ClassId))
+            .ToListAsync();
 
-        var adjustments = allowedClassIds.Count == 0
-            ? []
-            : await Context.TuitionAdjustments
-                .AsNoTracking()
-                .Where(a => a.TuitionPeriodId == periodId && allowedClassIds.Contains(a.ClassId))
-                .ToListAsync();
+        var adjustments = await Context.TuitionAdjustments
+            .AsNoTracking()
+            .Where(a => a.TuitionPeriodId == query.PeriodId && scope.ClassIds.Contains(a.ClassId))
+            .ToListAsync();
 
         var paymentDict = payments
             .GroupBy(p => (p.StudentId, p.ClassId))
@@ -282,29 +380,23 @@ public class ReportsController : BaseApiController
     }
 
     [HttpGet("financial-analytics")]
-    public async Task<IActionResult> GetFinancialAnalytics(
-        [FromQuery] int semesterId,
-        [FromQuery] int? fromPeriodId = null,
-        [FromQuery] int? toPeriodId = null)
+    public async Task<IActionResult> GetFinancialAnalytics([FromQuery] ReportQueryFilter filter)
     {
-        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(semesterId, fromPeriodId, toPeriodId);
+        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(filter, requireManager: true);
         if (errorResult != null || scope == null)
         {
             return errorResult ?? NotFound(new { message = SemesterNotFoundMessage });
         }
 
-        var hasExplicitFilter = fromPeriodId.HasValue || toPeriodId.HasValue;
+        var hasExplicitFilter = filter.FromPeriodId.HasValue || filter.ToPeriodId.HasValue;
         var report = await FinancialReportBuilder.BuildAsync(Context, scope, hasExplicitFilter);
         return Ok(report);
     }
 
     [HttpGet("enrollment-attendance")]
-    public async Task<IActionResult> GetEnrollmentAndAttendanceAnalytics(
-        [FromQuery] int semesterId,
-        [FromQuery] int? fromPeriodId = null,
-        [FromQuery] int? toPeriodId = null)
+    public async Task<IActionResult> GetEnrollmentAndAttendanceAnalytics([FromQuery] ReportQueryFilter filter)
     {
-        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(semesterId, fromPeriodId, toPeriodId);
+        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(filter, requireManager: false);
         if (errorResult != null || scope == null)
         {
             return errorResult ?? NotFound(new { message = SemesterNotFoundMessage });
@@ -315,12 +407,9 @@ public class ReportsController : BaseApiController
     }
 
     [HttpGet("teacher-academic")]
-    public async Task<IActionResult> GetTeacherAndAcademicAnalytics(
-        [FromQuery] int semesterId,
-        [FromQuery] int? fromPeriodId = null,
-        [FromQuery] int? toPeriodId = null)
+    public async Task<IActionResult> GetTeacherAndAcademicAnalytics([FromQuery] ReportQueryFilter filter)
     {
-        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(semesterId, fromPeriodId, toPeriodId);
+        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(filter, requireManager: false);
         if (errorResult != null || scope == null)
         {
             return errorResult ?? NotFound(new { message = SemesterNotFoundMessage });
@@ -330,10 +419,75 @@ public class ReportsController : BaseApiController
         return Ok(report);
     }
 
+    [HttpGet("teacher-session-log")]
+    public async Task<IActionResult> GetTeacherSessionLog([FromQuery] ReportQueryFilter filter)
+    {
+        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(filter, requireManager: false);
+        if (errorResult != null || scope == null)
+        {
+            return errorResult ?? NotFound(new { message = SemesterNotFoundMessage });
+        }
+
+        var payload = await SessionAuditReportBuilder.BuildTeacherSessionLogAsync(Context, scope);
+        return Ok(payload);
+    }
+
+    [HttpGet("student-report-card")]
+    public async Task<IActionResult> GetStudentReportCard([FromQuery] StudentReportCardQuery query)
+    {
+        var filter = new ReportQueryFilter
+        {
+            SemesterId = query.SemesterId,
+            FromPeriodId = query.FromPeriodId,
+            ToPeriodId = query.ToPeriodId,
+            ClassId = query.ClassId
+        };
+
+        var (scope, errorResult) = await ResolveAuthorizedScopeAsync(filter, requireManager: false);
+        if (errorResult != null || scope == null)
+        {
+            return errorResult ?? NotFound(new { message = SemesterNotFoundMessage });
+        }
+
+        var card = await StudentReportCardBuilder.BuildAsync(Context, scope, query.StudentId);
+        if (card == null)
+        {
+            return NotFound(new { message = "Không tìm thấy hồ sơ học sinh trong phạm vi lớp được phân quyền." });
+        }
+
+        return Ok(card);
+    }
+
+    private async Task<object?> LoadCenterPaymentBankInfoAsync(int centerId)
+    {
+        var center = await Context.Centers
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .FirstOrDefaultAsync(c => c.Id == centerId);
+
+        if (center == null)
+        {
+            return null;
+        }
+
+        var hasPayOs = !string.IsNullOrWhiteSpace(center.PayOSClientId)
+            && !string.IsNullOrWhiteSpace(center.PayOSApiKey)
+            && !string.IsNullOrWhiteSpace(center.PayOSChecksumKey);
+
+        return new
+        {
+            centerName = center.Name,
+            bankName = center.BankName ?? string.Empty,
+            bankAccountNumber = center.BankAccountNumber ?? string.Empty,
+            bankAccountName = center.BankAccountName ?? string.Empty,
+            paymentQrCode = center.PaymentQrCode ?? string.Empty,
+            hasPayOsConfigured = hasPayOs
+        };
+    }
+
     private async Task<(ScopedReportScope? Scope, IActionResult? ErrorResult)> ResolveAuthorizedScopeAsync(
-        int semesterId,
-        int? fromPeriodId,
-        int? toPeriodId)
+        ReportQueryFilter filter,
+        bool requireManager)
     {
         var user = await GetCurrentUserAsync();
         if (user == null)
@@ -346,6 +500,11 @@ public class ReportsController : BaseApiController
             return (null, Forbid());
         }
 
+        if (requireManager && user.Role != UserRoles.Manager)
+        {
+            return (null, Forbid());
+        }
+
         var classesQuery = user.Role == UserRoles.Teacher
             ? ScopeClassesForTeacher(Context.Classes.AsNoTracking(), user)
             : Context.Classes.AsNoTracking().AsQueryable();
@@ -354,9 +513,7 @@ public class ReportsController : BaseApiController
             Context,
             user,
             classesQuery,
-            semesterId,
-            fromPeriodId,
-            toPeriodId);
+            filter);
 
         if (scope == null)
         {

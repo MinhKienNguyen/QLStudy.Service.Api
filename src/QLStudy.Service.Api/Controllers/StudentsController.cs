@@ -6,6 +6,7 @@ using QLStudy.Domain.Entities;
 using QLStudy.Domain.Services;
 using QLStudy.Infrastructure.Data;
 using QLStudy.Service.Api.Authentication;
+using QLStudy.Service.Api.Services.Security;
 using QLStudy.Service.Api.Services.Students;
 
 namespace QLStudy.API.Controllers;
@@ -15,9 +16,12 @@ namespace QLStudy.API.Controllers;
 [Authorize]
 public class StudentsController : BaseApiController
 {
-    public StudentsController(QLStudyDbContext context)
+    private readonly ISecurityAuditService _auditService;
+
+    public StudentsController(QLStudyDbContext context, ISecurityAuditService auditService)
         : base(context)
     {
+        _auditService = auditService;
     }
 
     public sealed class StudentClassEnrollmentDto
@@ -423,6 +427,12 @@ public class StudentsController : BaseApiController
         {
             return BadRequest(new { message = "Không thể xóa học sinh đã có dữ liệu đóng học phí." });
         }
+
+        _auditService.Enqueue(new AuditEventPayload(
+            SecurityAuditEvents.StudentDeleted,
+            $"Xóa hồ sơ học sinh '{student.Name}' (ID #{student.Id}).",
+            AuditSeverities.Warning,
+            student.Name));
 
         Context.Students.Remove(student);
         await Context.SaveChangesAsync();

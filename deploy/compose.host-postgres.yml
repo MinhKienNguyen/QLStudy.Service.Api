@@ -10,6 +10,7 @@ services:
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_URLS: http://127.0.0.1:8080
       ASPNETCORE_FORWARDEDHEADERS_ENABLED: "true"
+      DataProtection__KeysPath: /app/Keys
       DatabaseProvider: PostgreSQL
       SeedExcelOnStartup: "false"
       ConnectionStrings__PostgresConnection: ${POSTGRES_CONNECTION_STRING:?Set POSTGRES_CONNECTION_STRING for the existing server database}
@@ -21,6 +22,7 @@ services:
       TZ: Asia/Ho_Chi_Minh
     volumes:
       - api_logs:/app/Logs
+      - api_keys:/app/Keys
     security_opt:
       - no-new-privileges:true
     logging:
@@ -49,3 +51,5 @@ services:
 volumes:
   api_logs:
     name: qlstudy_api_logs
+  api_keys:
+    name: qlstudy_api_keys

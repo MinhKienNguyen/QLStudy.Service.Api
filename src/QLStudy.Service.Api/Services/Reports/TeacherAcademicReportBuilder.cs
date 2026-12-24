@@ -13,6 +13,7 @@ public static class TeacherAcademicReportBuilder
     private sealed record AcademicSnapshot(
         IReadOnlyDictionary<int, string> TeacherNames,
         IReadOnlyDictionary<int, string> SubjectNames,
+        IReadOnlyDictionary<int, string> PenaltyRuleNames,
         IReadOnlyList<StudentClass> StudentClasses,
         IReadOnlyDictionary<(int StudentId, int ClassId), List<StudentClassEnrollment>> Enrollments,
         IReadOnlyList<Attendance> Attendances,
@@ -29,8 +30,8 @@ public static class TeacherAcademicReportBuilder
         }
 
         var snapshot = await LoadSnapshotAsync(context, scope);
-        var teacherPerformance = BuildTeacherPerformance(scope.Classes, snapshot);
-        var subjectSummary = BuildSubjectSummary(scope.Classes, snapshot);
+        var teacherPerformance = BuildTeacherPerformance(scope.Classes, snapshot, scope.CanViewFinancials);
+        var subjectSummary = BuildSubjectSummary(scope.Classes, snapshot, scope.CanViewFinancials);
         var academics = BuildAcademicQuality(scope.Classes, snapshot);
 
         return new
@@ -57,6 +58,11 @@ public static class TeacherAcademicReportBuilder
             .AsNoTracking()
             .Select(s => new { s.Id, s.Name })
             .ToDictionaryAsync(s => s.Id, s => s.Name);
+
+        var penaltyRuleNames = await context.PenaltyRules
+            .AsNoTracking()
+            .Select(r => new { r.Id, r.Name })
+            .ToDictionaryAsync(r => r.Id, r => r.Name);
 
         var studentClasses = await context.StudentClasses
             .AsNoTracking()
@@ -120,6 +126,7 @@ public static class TeacherAcademicReportBuilder
         return new AcademicSnapshot(
             teachers,
             subjects,
+            penaltyRuleNames,
             studentClasses,
             enrollmentLookup,
             attendances,
@@ -131,13 +138,14 @@ public static class TeacherAcademicReportBuilder
 
     private static List<object> BuildTeacherPerformance(
         IReadOnlyList<Class> classes,
-        AcademicSnapshot snapshot)
+        AcademicSnapshot snapshot,
+        bool canViewFinancials)
     {
         var attByClass = snapshot.Attendances
             .GroupBy(a => a.ClassId)
             .ToDictionary(g => g.Key, g => g.ToList());
 
-        var rows = new List<(decimal Revenue, int ActiveStudents, object Payload)>();
+        var rows = new List<(decimal SortMetric, int ActiveStudents, object Payload)>();
 
         foreach (var group in classes.GroupBy(c => c.TeacherId ?? 0))
         {
@@ -158,10 +166,12 @@ public static class TeacherAcademicReportBuilder
             var retentionRate = totalReg > 0 ? Math.Round((decimal)activeReg / totalReg * 100m, 1) : 100m;
 
             var (taughtDays, offDays, attRate) = SummarizeTeacherAttendance(teacherClasses, attByClass);
-            var revenue = teacherClasses.Sum(
+            var rawRevenue = teacherClasses.Sum(
                 c => snapshot.RevenueByClass.TryGetValue(c.Id, out var rev) ? rev : 0m);
+            var visibleRevenue = canViewFinancials ? rawRevenue : 0m;
+            var sortMetric = canViewFinancials ? rawRevenue : taughtDays;
 
-            rows.Add((revenue, activeReg, new
+            rows.Add((sortMetric, activeReg, new
             {
                 teacherId,
                 teacherName,
@@ -172,12 +182,12 @@ public static class TeacherAcademicReportBuilder
                 offSessions = offDays,
                 attendanceRate = attRate,
                 retentionRate,
-                revenueCollected = revenue
+                revenueCollected = visibleRevenue
             }));
         }
 
         return rows
-            .OrderByDescending(r => r.Revenue)
+            .OrderByDescending(r => r.SortMetric)
             .ThenByDescending(r => r.ActiveStudents)
             .Select(r => r.Payload)
             .ToList();
@@ -245,7 +255,8 @@ public static class TeacherAcademicReportBuilder
 
     private static List<object> BuildSubjectSummary(
         IReadOnlyList<Class> classes,
-        AcademicSnapshot snapshot)
+        AcademicSnapshot snapshot,
+        bool canViewFinancials)
     {
         return classes
             .GroupBy(c => c.SubjectId ?? 0)
@@ -257,7 +268,7 @@ public static class TeacherAcademicReportBuilder
 
                 var classIds = group.Select(c => c.Id).ToHashSet();
                 var (_, activeStudents) = CountActiveRegistrations(classIds, snapshot);
-                var revenue = group.Sum(
+                var rawRevenue = group.Sum(
                     c => snapshot.RevenueByClass.TryGetValue(c.Id, out var rev) ? rev : 0m);
 
                 return new
@@ -266,10 +277,11 @@ public static class TeacherAcademicReportBuilder
                     subjectName,
                     classCount = group.Count(),
                     activeStudents,
-                    revenueCollected = revenue
+                    revenueCollected = canViewFinancials ? rawRevenue : 0m
                 };
             })
             .OrderByDescending(x => x.revenueCollected)
+            .ThenByDescending(x => x.activeStudents)
             .Cast<object>()
             .ToList();
     }
@@ -301,6 +313,7 @@ public static class TeacherAcademicReportBuilder
         };
 
         var classAcademics = BuildClassAcademics(classes, normalizedScores, snapshot);
+        var penaltyBreakdown = BuildPenaltyBreakdown(snapshot);
         var (topPerformers, needSupport) = BuildStudentAcademicRankings(normalizedScores, snapshot);
 
         return new
@@ -316,9 +329,41 @@ public static class TeacherAcademicReportBuilder
             },
             scoreDistribution = distribution,
             classAcademics,
+            penaltyBreakdown,
             topPerformers,
             studentsNeedingSupport = needSupport
         };
+    }
+
+    private static List<object> BuildPenaltyBreakdown(AcademicSnapshot snapshot)
+    {
+        var total = snapshot.Penalties.Count;
+        if (total == 0)
+        {
+            return [];
+        }
+
+        return snapshot.Penalties
+            .GroupBy(p => p.PenaltyRuleId)
+            .Select(g =>
+            {
+                var ruleName = snapshot.PenaltyRuleNames.TryGetValue(g.Key, out var found)
+                    ? found
+                    : "Vi phạm nội quy khác";
+                var count = g.Count();
+                return new
+                {
+                    ruleId = g.Key,
+                    ruleName,
+                    count,
+                    percentage = Math.Round((decimal)count / total * 100m, 1),
+                    totalAmount = g.Sum(x => x.Amount)
+                };
+            })
+            .OrderByDescending(x => x.count)
+            .ThenByDescending(x => x.totalAmount)
+            .Cast<object>()
+            .ToList();
     }
 
     private static List<object> BuildClassAcademics(
@@ -389,15 +434,18 @@ public static class TeacherAcademicReportBuilder
         foreach (var key in allKeys)
         {
             scLookup.TryGetValue(key, out var sc);
-            var studentName = sc?.Student?.Name ?? $"HS #{key.StudentId}";
-            var className = sc?.Class?.Name ?? $"Lớp #{key.ClassId}";
+            var studentIdentity = new StudentRankingIdentity(
+                key.StudentId,
+                key.ClassId,
+                sc?.Student?.Name ?? $"HS #{key.StudentId}",
+                sc?.Student?.PhoneNumber ?? string.Empty,
+                sc?.Class?.Name ?? $"Lớp #{key.ClassId}");
             var studentScores = scoresByStudentClass.TryGetValue(key, out var foundScores) ? foundScores : [];
             var penaltyCount = penaltyLookup.TryGetValue(key, out var pCount) ? pCount : 0;
             var rewardCount = snapshot.RewardCountByStudent.TryGetValue(key.StudentId, out var rCount) ? rCount : 0;
 
             EvaluateStudentRanking(
-                studentName,
-                className,
+                studentIdentity,
                 studentScores,
                 penaltyCount,
                 rewardCount,
@@ -421,9 +469,15 @@ public static class TeacherAcademicReportBuilder
         return (topResult, supportResult);
     }
 
+    private sealed record StudentRankingIdentity(
+        int StudentId,
+        int ClassId,
+        string StudentName,
+        string PhoneNumber,
+        string ClassName);
+
     private static void EvaluateStudentRanking(
-        string studentName,
-        string className,
+        StudentRankingIdentity identity,
         IReadOnlyList<(StudentScore Row, decimal Normalized)> studentScores,
         int penaltyCount,
         int rewardCount,
@@ -437,8 +491,11 @@ public static class TeacherAcademicReportBuilder
         {
             topList.Add((avg, testCount, new
             {
-                studentName,
-                className,
+                studentId = identity.StudentId,
+                classId = identity.ClassId,
+                studentName = identity.StudentName,
+                phoneNumber = identity.PhoneNumber,
+                className = identity.ClassName,
                 testCount,
                 averageScore10 = avg,
                 rewardCount
@@ -471,8 +528,11 @@ public static class TeacherAcademicReportBuilder
         var priority = (testCount > 0 ? Math.Max(0m, 7m - avg) : 0m) + dropDelta + penaltyCount;
         supportList.Add((priority, new
         {
-            studentName,
-            className,
+            studentId = identity.StudentId,
+            classId = identity.ClassId,
+            studentName = identity.StudentName,
+            phoneNumber = identity.PhoneNumber,
+            className = identity.ClassName,
             testCount,
             averageScore10 = testCount > 0 ? avg : (decimal?)null,
             penaltyCount,
@@ -523,6 +583,7 @@ public static class TeacherAcademicReportBuilder
                 },
                 scoreDistribution = Array.Empty<object>(),
                 classAcademics = Array.Empty<object>(),
+                penaltyBreakdown = Array.Empty<object>(),
                 topPerformers = Array.Empty<object>(),
                 studentsNeedingSupport = Array.Empty<object>()
             }

@@ -10,7 +10,11 @@ public sealed record AuthenticatedUserContext(
     string PhoneNumber,
     string Role,
     string Status,
+    bool IsSuperAdmin,
     int TokenVersion,
+    bool MustChangePassword,
+    bool TwoFactorEnabled,
+    IReadOnlySet<string> ActiveSessionKeys,
     IReadOnlySet<int> SubjectIds,
     int? StudentId,
     IReadOnlyList<StudentSummaryItem> AssociatedStudents);
@@ -23,6 +27,7 @@ public sealed record CachedCenterMeta(
     string UiTemplate,
     string UiColorMode,
     string UiAccentTheme,
+    string? UiBackgroundColor,
     string Status);
 
 public interface IAppCacheService

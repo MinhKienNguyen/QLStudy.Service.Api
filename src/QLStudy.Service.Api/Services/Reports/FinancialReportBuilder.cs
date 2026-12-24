@@ -19,13 +19,25 @@ public static class FinancialReportBuilder
         IReadOnlyDictionary<(int StudentId, int ClassId, int PeriodId), TuitionAdjustment> Adjustments,
         IReadOnlyList<PayOSTransaction> PayOsTransactions);
 
+    public sealed record StudentDebtItemDto(
+        int ClassId,
+        string ClassName,
+        int PeriodId,
+        string MonthName,
+        decimal AmountDue,
+        decimal AmountPaid,
+        decimal AmountRemaining);
+
     private sealed class StudentDebtAccumulator
     {
         public required int StudentId { get; init; }
         public required string StudentName { get; init; }
         public required string PhoneNumber { get; init; }
+        public int PrimaryClassId { get; set; }
+        public int LatestDuePeriodId { get; set; }
         public HashSet<string> Classes { get; } = new(StringComparer.OrdinalIgnoreCase);
         public List<string> UnpaidPeriods { get; } = [];
+        public List<StudentDebtItemDto> DebtItems { get; } = [];
         public HashSet<string> DistinctPeriodNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         public int PartialCount { get; set; }
         public decimal TotalNetDue { get; set; }
@@ -266,6 +278,8 @@ public static class FinancialReportBuilder
         int StudentId,
         string StudentName,
         string PhoneNumber,
+        int PrimaryClassId,
+        int LatestDuePeriodId,
         string ClassNames,
         string UnpaidPeriods,
         int MonthsOwed,
@@ -273,7 +287,8 @@ public static class FinancialReportBuilder
         string AgingBucket,
         decimal TotalNetDue,
         decimal TotalPaid,
-        decimal TotalRemaining);
+        decimal TotalRemaining,
+        IReadOnlyList<StudentDebtItemDto> DebtItems);
 
     private static List<StudentDebtRow> BuildStudentDebts(
         IReadOnlyList<TuitionPeriod> duePeriods,
@@ -307,6 +322,8 @@ public static class FinancialReportBuilder
                     x.StudentId,
                     x.StudentName,
                     x.PhoneNumber,
+                    x.PrimaryClassId,
+                    x.LatestDuePeriodId,
                     string.Join(", ", x.Classes),
                     string.Join(", ", x.UnpaidPeriods.Take(6)),
                     monthsOwed,
@@ -314,7 +331,8 @@ public static class FinancialReportBuilder
                     bucket,
                     x.TotalNetDue,
                     x.TotalPaid,
-                    x.TotalRemaining);
+                    x.TotalRemaining,
+                    x.DebtItems);
             })
             .ToList();
     }
@@ -359,9 +377,23 @@ public static class FinancialReportBuilder
             map[sc.StudentId] = acc;
         }
 
+        if (acc.PrimaryClassId == 0)
+        {
+            acc.PrimaryClassId = sc.ClassId;
+        }
+
+        acc.LatestDuePeriodId = period.Id;
         acc.Classes.Add(sc.Class.Name);
         acc.DistinctPeriodNames.Add(period.MonthName);
         acc.UnpaidPeriods.Add($"{sc.Class.Name} ({period.MonthName})");
+        acc.DebtItems.Add(new StudentDebtItemDto(
+            sc.ClassId,
+            sc.Class.Name,
+            period.Id,
+            period.MonthName,
+            due,
+            paid,
+            remaining));
         if (paid > 0m)
         {
             acc.PartialCount++;
@@ -499,6 +531,71 @@ public static class FinancialReportBuilder
             AdjustmentTypes.FixedAmount => "Ấn định mức thu ưu đãi",
             _ => "Điều chỉnh khác"
         };
+
+    public static async Task<IReadOnlyList<object>> BuildRevenueLedgerAsync(
+        QLStudyDbContext context,
+        ScopedReportScope scope)
+    {
+        if (scope.ClassIds.Count == 0 || scope.SelectedPeriods.Count == 0)
+        {
+            return Array.Empty<object>();
+        }
+
+        var periodIds = scope.SelectedPeriods.Select(p => p.Id).ToList();
+        var periodOrder = scope.SelectedPeriods
+            .Select((p, idx) => (p.Id, p.MonthName, idx))
+            .ToDictionary(x => x.Id, x => (x.MonthName, x.idx));
+
+        var payments = await context.TuitionPayments
+            .AsNoTracking()
+            .Where(p => scope.ClassIds.Contains(p.ClassId) &&
+                        periodIds.Contains(p.TuitionPeriodId) &&
+                        p.AmountPaid > 0m)
+            .ToListAsync();
+
+        if (payments.Count == 0)
+        {
+            return Array.Empty<object>();
+        }
+
+        var studentIds = payments.Select(p => p.StudentId).Distinct().ToList();
+        var studentNames = await context.Students
+            .AsNoTracking()
+            .Where(s => studentIds.Contains(s.Id))
+            .Select(s => new { s.Id, s.Name })
+            .ToDictionaryAsync(s => s.Id, s => s.Name);
+
+        var classNames = scope.Classes.ToDictionary(c => c.Id, c => c.Name);
+
+        return payments
+            .Select(p =>
+            {
+                var cName = classNames.TryGetValue(p.ClassId, out var foundCls) ? foundCls : $"Lớp #{p.ClassId}";
+                var sName = studentNames.TryGetValue(p.StudentId, out var foundStu) ? foundStu : $"HS #{p.StudentId}";
+                var pMeta = periodOrder.TryGetValue(p.TuitionPeriodId, out var foundPer)
+                    ? foundPer
+                    : (MonthName: string.Empty, idx: 0);
+
+                return new
+                {
+                    classId = p.ClassId,
+                    className = cName,
+                    studentId = p.StudentId,
+                    studentName = sName,
+                    periodId = p.TuitionPeriodId,
+                    monthName = pMeta.MonthName,
+                    periodOrder = pMeta.idx,
+                    amountPaid = p.AmountPaid,
+                    paidAt = p.PaidAt,
+                    notes = p.Notes ?? string.Empty
+                };
+            })
+            .OrderBy(x => x.className)
+            .ThenBy(x => x.studentName)
+            .ThenBy(x => x.periodOrder)
+            .Cast<object>()
+            .ToList();
+    }
 
     private static object BuildEmptyResponse() =>
         new

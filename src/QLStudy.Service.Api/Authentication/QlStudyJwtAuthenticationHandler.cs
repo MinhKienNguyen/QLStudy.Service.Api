@@ -12,6 +12,7 @@ public sealed class QlStudyJwtAuthenticationHandler : AuthenticationHandler<Auth
 {
     public const string SchemeName = "QlStudyJwt";
     public const string CachedUserContextItemKey = "__qlstudy_user_ctx";
+    public const string CurrentSessionKeyItemKey = "__qlstudy_session_key";
 
     private readonly IConfiguration _configuration;
     private readonly IAppCacheService _appCache;
@@ -62,7 +63,30 @@ public sealed class QlStudyJwtAuthenticationHandler : AuthenticationHandler<Auth
             return AuthenticateResult.Fail("Session token has been revoked.");
         }
 
-        Context.Items[CachedUserContextItemKey] = userCtx;
+        var sessionKey = principal.FindFirst(AuthConstants.SessionKeyClaim)?.Value;
+        if (!string.IsNullOrWhiteSpace(sessionKey) && !userCtx.ActiveSessionKeys.Contains(sessionKey))
+        {
+            return AuthenticateResult.Fail("Device session has been revoked.");
+        }
+
+        var centerClaimStr = principal.FindFirst(AuthConstants.CenterIdClaim)?.Value;
+        var claimCenterId = int.TryParse(centerClaimStr, out var parsedCenter) ? parsedCenter : userCtx.CenterId;
+
+        if (!userCtx.IsSuperAdmin && claimCenterId != userCtx.CenterId)
+        {
+            return AuthenticateResult.Fail("Cross-tenant token claim mismatch.");
+        }
+
+        var effectiveUserCtx = userCtx.IsSuperAdmin && claimCenterId > 0 && claimCenterId != userCtx.CenterId
+            ? userCtx with { CenterId = claimCenterId }
+            : userCtx;
+
+        Context.Items[CachedUserContextItemKey] = effectiveUserCtx;
+        if (!string.IsNullOrWhiteSpace(sessionKey))
+        {
+            Context.Items[CurrentSessionKeyItemKey] = sessionKey;
+        }
+
         var ticket = new AuthenticationTicket(principal, SchemeName);
         return AuthenticateResult.Success(ticket);
     }

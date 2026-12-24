@@ -6,6 +6,7 @@ using QLStudy.Domain.Entities;
 using QLStudy.Domain.Services;
 using QLStudy.Infrastructure.Data;
 using QLStudy.Service.Api.Authentication;
+using QLStudy.Service.Api.Services.Security;
 
 namespace QLStudy.API.Controllers;
 
@@ -15,9 +16,12 @@ namespace QLStudy.API.Controllers;
 [RequireScreenPermission(ScreenKeys.Tuition)]
 public class TuitionController : BaseApiController
 {
-    public TuitionController(QLStudyDbContext context)
+    private readonly ISecurityAuditService _auditService;
+
+    public TuitionController(QLStudyDbContext context, ISecurityAuditService auditService)
         : base(context)
     {
+        _auditService = auditService;
     }
 
     public sealed record PaymentUpdateDto(
@@ -67,6 +71,13 @@ public class TuitionController : BaseApiController
         {
             if (existingPayments.Count > 0)
             {
+                var oldPaid = existingPayments.Sum(p => p.AmountPaid);
+                _auditService.Enqueue(new AuditEventPayload(
+                    SecurityAuditEvents.TuitionModified,
+                    $"Xóa khoản đã thu {oldPaid:N0}k của học sinh #{dto.StudentId} (Lớp #{dto.ClassId}, Kỳ #{dto.PeriodId}).",
+                    AuditSeverities.Warning,
+                    $"Student#{dto.StudentId}"));
+
                 Context.TuitionPayments.RemoveRange(existingPayments);
                 await Context.SaveChangesAsync();
             }
@@ -89,6 +100,16 @@ public class TuitionController : BaseApiController
         var now = DateTime.UtcNow;
         if (primary != null)
         {
+            if (dto.Amount < primary.AmountPaid)
+            {
+                _auditService.Enqueue(new AuditEventPayload(
+                    SecurityAuditEvents.TuitionModified,
+                    $"Giảm số tiền đã thu từ {primary.AmountPaid:N0}k xuống {dto.Amount:N0}k "
+                        + $"(HS #{dto.StudentId}, Lớp #{dto.ClassId}, Kỳ #{dto.PeriodId}).",
+                    AuditSeverities.Warning,
+                    $"Student#{dto.StudentId}"));
+            }
+
             primary.AmountPaid = dto.Amount;
             primary.Notes = cleanNotes;
             primary.PaidAt = now;

@@ -2,6 +2,7 @@ using System.Net;
 using QLStudy.Application.Common.Caching;
 using QLStudy.Application.Common.Tenancy;
 using QLStudy.Domain.Constants;
+using QLStudy.Service.Api.Authentication;
 
 namespace QLStudy.Service.Api.Middleware;
 
@@ -27,17 +28,25 @@ public sealed class TenantMiddleware
             var centerIdClaim = context.User.FindFirst(AuthConstants.CenterIdClaim)?.Value;
             if (int.TryParse(centerIdClaim, out var claimCenterId) && claimCenterId > 0)
             {
+                var userCtx = context.Items.TryGetValue(
+                    QlStudyJwtAuthenticationHandler.CachedUserContextItemKey,
+                    out var rawCtx)
+                    ? rawCtx as AuthenticatedUserContext
+                    : null;
+
+                var isItAdmin = userCtx?.Role == UserRoles.SystemAdmin || userCtx?.IsSuperAdmin == true;
                 var userCenter = await appCache.GetCenterByIdAsync(claimCenterId, context.RequestAborted);
-                if (userCenter == null)
+                if (userCenter == null || (userCenter.Status != EntityStatuses.Active && !isItAdmin))
                 {
                     context.Response.StatusCode = StatusCodes.Status403Forbidden;
                     await context.Response.WriteAsJsonAsync(
-                        new { message = "Trung tâm của tài khoản không còn hoạt động." },
+                        new { message = "Trung tâm hiện đang tạm ngưng hoạt động hoặc không tồn tại." },
                         context.RequestAborted);
                     return;
                 }
 
-                if (!string.IsNullOrWhiteSpace(requestedCode)
+                if (!isItAdmin
+                    && !string.IsNullOrWhiteSpace(requestedCode)
                     && !string.Equals(requestedCode.Trim(), userCenter.Code, StringComparison.OrdinalIgnoreCase))
                 {
                     context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -57,7 +66,7 @@ public sealed class TenantMiddleware
         if (!string.IsNullOrWhiteSpace(requestedCode))
         {
             var center = await appCache.GetCenterByCodeAsync(requestedCode, context.RequestAborted);
-            if (center != null)
+            if (center != null && center.Status == EntityStatuses.Active)
             {
                 currentTenant.SetTenant(center.Id, center.Code);
             }

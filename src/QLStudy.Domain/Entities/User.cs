@@ -16,6 +16,7 @@ public class User : ITenantScoped
 
     public string Role { get; set; } = UserRoles.Teacher;
     public string Status { get; set; } = EntityStatuses.Active;
+    public bool IsSuperAdmin { get; set; }
 
     [JsonIgnore]
     public string? Token { get; set; }
@@ -28,6 +29,22 @@ public class User : ITenantScoped
 
     [JsonIgnore]
     public DateTime? RefreshTokenExpiresAt { get; set; }
+
+    public bool MustChangePassword { get; set; }
+
+    [JsonIgnore]
+    public int FailedLoginCount { get; set; }
+
+    [JsonIgnore]
+    public DateTime? LockoutEndAt { get; set; }
+
+    public bool TwoFactorEnabled { get; set; }
+
+    [JsonIgnore]
+    public string? TwoFactorSecret { get; set; }
+
+    [JsonIgnore]
+    public string? TwoFactorRecoveryCodesHash { get; set; }
 
     public int? StudentId { get; set; }
 
@@ -42,4 +59,7 @@ public class User : ITenantScoped
 
     [JsonIgnore]
     public ICollection<UserSubject> UserSubjects { get; set; } = new List<UserSubject>();
+
+    [JsonIgnore]
+    public ICollection<UserSession> Sessions { get; set; } = new List<UserSession>();
 }

@@ -5,6 +5,7 @@
 **/bin
 **/obj
 **/Logs
+**/Keys
 *.log
 Backups
 deploy

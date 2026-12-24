@@ -11,6 +11,9 @@
 *.log
 **/Logs/
 
+# Local DataProtection key ring (do not commit 2FA encryption keys)
+**/Keys/
+
 # Local databases and backups
 **/*.db
 **/*.db-shm

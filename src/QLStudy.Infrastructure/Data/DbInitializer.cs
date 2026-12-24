@@ -12,6 +12,7 @@ public static class DbInitializer
     {
         SeedSubjects(context);
         SeedDefaultManager(context);
+        SeedDefaultSystemAdmin(context);
         SeedScreenPermissions(context);
         SeedPenaltyRules(context);
         BackfillClassSubjectsAndTuition(context);
@@ -50,17 +51,46 @@ public static class DbInitializer
 
         var adminUser = new User
         {
-            FullName = "Trưởng bộ phận",
+            FullName = "Quản lý Trung tâm",
             Email = adminEmail,
             PhoneNumber = "0123456789",
             Role = UserRoles.Manager,
-            Status = EntityStatuses.Active
+            Status = EntityStatuses.Active,
+            IsSuperAdmin = false
         };
 
         var passwordHasher = new PasswordHasher<User>();
         adminUser.PasswordHash = passwordHasher.HashPassword(adminUser, "admin");
 
         context.Users.Add(adminUser);
+        context.SaveChanges();
+    }
+
+    private static void SeedDefaultSystemAdmin(QLStudyDbContext context)
+    {
+        const string itAdminEmail = "itadmin@qlstudy.com";
+        if (context.Users.Any(u => u.Email == itAdminEmail || u.Role == UserRoles.SystemAdmin))
+        {
+            return;
+        }
+
+        var itAdminUser = new User
+        {
+            CenterId = 1,
+            FullName = "Quản trị Hệ thống (IT Admin)",
+            Email = itAdminEmail,
+            PhoneNumber = "0900000001",
+            Role = UserRoles.SystemAdmin,
+            Status = EntityStatuses.Active,
+            IsSuperAdmin = true,
+            MustChangePassword = false,
+            TokenVersion = 1
+        };
+
+        var passwordHasher = new PasswordHasher<User>();
+        itAdminUser.PasswordHash = passwordHasher.HashPassword(itAdminUser, "ItAdmin@123");
+
+        context.Users.Add(itAdminUser);
         context.SaveChanges();
     }
 

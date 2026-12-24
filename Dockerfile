@@ -26,6 +26,7 @@ ENV ASPNETCORE_URLS=http://+:8080 \
     DOTNET_EnableDiagnostics=0
 
 COPY --from=build --chown=app:app /app/publish .
+RUN mkdir -p /app/Logs /app/Keys && chown -R app:app /app/Logs /app/Keys
 
 USER app
 

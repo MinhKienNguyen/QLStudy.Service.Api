@@ -49,6 +49,8 @@ public class QLStudyDbContext : DbContext
     public DbSet<StudentScore> StudentScores => Set<StudentScore>();
     public DbSet<Announcement> Announcements => Set<Announcement>();
     public DbSet<PayOSTransaction> PayOSTransactions => Set<PayOSTransaction>();
+    public DbSet<UserSession> UserSessions => Set<UserSession>();
+    public DbSet<SecurityAuditLog> SecurityAuditLogs => Set<SecurityAuditLog>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -90,6 +92,14 @@ public class QLStudyDbContext : DbContext
         ConfigureTenant<StudentScore>(modelBuilder);
         ConfigureTenant<Announcement>(modelBuilder);
         ConfigureTenant<PayOSTransaction>(modelBuilder);
+        ConfigureTenant<UserSession>(modelBuilder);
+        ConfigureTenant<SecurityAuditLog>(modelBuilder);
+
+        modelBuilder.Entity<UserSession>()
+            .HasOne(s => s.User)
+            .WithMany(u => u.Sessions)
+            .HasForeignKey(s => s.UserId)
+            .OnDelete(DeleteBehavior.Cascade);
 
         modelBuilder.Entity<StudentClass>()
             .HasQueryFilter(sc => sc.Student != null && sc.Student.CenterId == ActiveCenterId);
