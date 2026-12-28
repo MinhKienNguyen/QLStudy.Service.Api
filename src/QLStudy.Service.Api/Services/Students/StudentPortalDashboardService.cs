@@ -3,6 +3,7 @@ using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 using QLStudy.Domain.Services;
 using QLStudy.Infrastructure.Data;
+using QLStudy.Service.Api.Services.Reports;
 
 namespace QLStudy.Service.Api.Services.Students;
 
@@ -39,7 +40,7 @@ public static class StudentPortalDashboardService
 
         if (activeSemester == null)
         {
-            return BuildEmptyDashboardResponse(student.Name);
+            return BuildEmptyDashboardResponse(student.Id, student.Name);
         }
 
         var studentClasses = await context.StudentClasses
@@ -48,20 +49,40 @@ public static class StudentPortalDashboardService
                 .ThenInclude(c => c!.Schedules)
             .Include(sc => sc.Class)
                 .ThenInclude(c => c!.Teacher)
+            .Include(sc => sc.Class)
+                .ThenInclude(c => c!.Subject)
             .Where(sc => sc.StudentId == studentId && sc.Class != null && sc.Class.SemesterId == activeSemester.Id)
             .ToListAsync(cancellationToken);
+
+        var enrolledClasses = studentClasses
+            .Select(sc => new
+            {
+                classId = sc.ClassId,
+                className = sc.Class!.Name,
+                subjectName = sc.Class.Subject?.Name ?? string.Empty,
+                teacherName = sc.Class.Teacher?.FullName ?? string.Empty
+            })
+            .OrderBy(c => c.className)
+            .ToList();
 
         var schedules = studentClasses
             .SelectMany(sc => sc.Class!.Schedules.Select(sched => new
             {
+                classId = sc.ClassId,
                 className = sc.Class.Name,
                 dayOfWeek = sched.DayOfWeek,
                 timeSlot = sched.TimeSlot,
-                room = sc.Class.Teacher != null ? $"GV: {sc.Class.Teacher.FullName}" : "Theo lịch trung tâm"
+                room = !string.IsNullOrWhiteSpace(sched.Room)
+                    ? $"Phòng {sched.Room}"
+                    : (sc.Class.Teacher != null ? $"GV: {sc.Class.Teacher.FullName}" : "Theo lịch trung tâm"),
+                roomCode = sched.Room ?? string.Empty,
+                teacherName = sc.Class.Teacher?.FullName ?? string.Empty
             }))
             .ToList();
 
-        var attendanceSummary = await BuildAttendanceSummaryAsync(
+        var classIds = studentClasses.Select(sc => sc.ClassId).Distinct().ToList();
+
+        var (attendanceSummary, attendanceHistory) = await BuildAttendanceDataAsync(
             context,
             studentId,
             activeSemester.Id,
@@ -74,41 +95,66 @@ public static class StudentPortalDashboardService
             studentClasses,
             cancellationToken);
 
+        var (academicSummary, scores, rewards) = await LoadAcademicAndRewardsAsync(
+            context,
+            studentId,
+            classIds,
+            cancellationToken);
+
         var penalties = await LoadStudentPenaltiesAsync(
             context,
             studentId,
             activeSemester.Id,
             cancellationToken);
 
-        var classIds = studentClasses.Select(sc => sc.ClassId).ToList();
         var announcements = await LoadStudentAnnouncementsAsync(context, classIds, cancellationToken);
+        var lessonLogs = await LoadRecentLessonLogsAsync(context, classIds, cancellationToken);
+        var leaveRequests = await LoadStudentLeaveRequestsAsync(context, studentId, classIds, cancellationToken);
 
         return new
         {
+            studentId = student.Id,
             studentName = student.Name,
+            semesterId = activeSemester.Id,
+            semesterName = activeSemester.Name,
+            enrolledClasses,
             schedules,
             tuition = tuitionSummary,
             attendance = attendanceSummary,
+            attendanceHistory,
+            academicSummary,
+            scores,
+            rewards,
+            lessonLogs,
+            leaveRequests,
             penalties,
             announcements
         };
     }
 
-    private static async Task<object> BuildAttendanceSummaryAsync(
+    private static async Task<(object Summary, object History)> BuildAttendanceDataAsync(
         QLStudyDbContext context,
         int studentId,
         int semesterId,
         CancellationToken cancellationToken)
     {
-        var statuses = await context.Attendances
+        var records = await context.Attendances
             .AsNoTracking()
             .Where(a => a.StudentId == studentId && a.Class != null && a.Class.SemesterId == semesterId)
-            .Select(a => a.Status)
+            .OrderByDescending(a => a.Date)
+            .Select(a => new
+            {
+                a.ClassId,
+                className = a.Class!.Name,
+                a.Date,
+                a.Status,
+                a.Note
+            })
             .ToListAsync(cancellationToken);
 
-        var presentCount = statuses.Count(s => s == AttendanceStatuses.Present);
-        var lateCount = statuses.Count(s => s == AttendanceStatuses.Late);
-        var absentCount = statuses.Count(s => s == AttendanceStatuses.Absent);
+        var presentCount = records.Count(r => r.Status == AttendanceStatuses.Present);
+        var lateCount = records.Count(r => r.Status == AttendanceStatuses.Late);
+        var absentCount = records.Count(r => r.Status == AttendanceStatuses.Absent);
         var total = presentCount + lateCount + absentCount;
 
         var rate = total == 0 ? 100 : (int)Math.Round((double)(presentCount + lateCount) / total * 100);
@@ -119,14 +165,119 @@ public static class StudentPortalDashboardService
             _ => "Xuất sắc"
         };
 
-        return new
+        var summary = new
         {
             attendanceRate = rate,
             attendanceStatus = statusLabel,
             presentCount,
             lateCount,
-            absentCount
+            absentCount,
+            totalSessions = total
         };
+
+        var history = records
+            .Take(60)
+            .Select(r => new
+            {
+                r.ClassId,
+                r.className,
+                date = r.Date.ToString(AuthConstants.IsoDateFormat),
+                status = r.Status,
+                note = r.Note ?? string.Empty
+            })
+            .ToList();
+
+        return (summary, history);
+    }
+
+    private static async Task<(object Summary, object Scores, object Rewards)> LoadAcademicAndRewardsAsync(
+        QLStudyDbContext context,
+        int studentId,
+        List<int> classIds,
+        CancellationToken cancellationToken)
+    {
+        var rewards = await context.StudentRewards
+            .AsNoTracking()
+            .Where(sr => sr.StudentId == studentId && sr.RewardOption != null)
+            .Select(sr => sr.RewardOption!.Name)
+            .ToListAsync(cancellationToken);
+
+        if (classIds.Count == 0)
+        {
+            return (
+                new { testCount = 0, averageScore10 = 0m, highestScore10 = 0m, trendDelta10 = 0m },
+                Array.Empty<object>(),
+                rewards);
+        }
+
+        var rawScores = await context.StudentScores
+            .AsNoTracking()
+            .Where(s => s.StudentId == studentId && classIds.Contains(s.ClassId))
+            .OrderByDescending(s => s.Date)
+            .ThenByDescending(s => s.Id)
+            .Select(s => new
+            {
+                s.Id,
+                s.ClassId,
+                className = s.Class != null ? s.Class.Name : string.Empty,
+                s.Date,
+                s.TestName,
+                s.Score,
+                s.MaxScore,
+                s.Note
+            })
+            .ToListAsync(cancellationToken);
+
+        var testNames = rawScores.Select(s => s.TestName).Distinct().ToList();
+        var classPeers = testNames.Count == 0
+            ? []
+            : await context.StudentScores
+                .AsNoTracking()
+                .Where(s => classIds.Contains(s.ClassId) && testNames.Contains(s.TestName))
+                .Select(s => new { s.ClassId, s.TestName, s.Score, s.MaxScore })
+                .ToListAsync(cancellationToken);
+
+        var classAvgLookup = classPeers
+            .GroupBy(x => (x.ClassId, x.TestName))
+            .ToDictionary(
+                g => g.Key,
+                g => Math.Round(g.Average(x => Normalize10(x.Score, x.MaxScore)), 2));
+
+        var mapped = rawScores
+            .Select(s =>
+            {
+                var norm10 = Normalize10(s.Score, s.MaxScore);
+                var clsAvg = classAvgLookup.TryGetValue((s.ClassId, s.TestName), out var avg) ? avg : norm10;
+                return new
+                {
+                    id = s.Id,
+                    classId = s.ClassId,
+                    className = s.className,
+                    date = s.Date.ToString(AuthConstants.IsoDateFormat),
+                    testName = s.TestName,
+                    score = s.Score,
+                    maxScore = s.MaxScore,
+                    score10 = norm10,
+                    classAverage10 = clsAvg,
+                    note = s.Note ?? string.Empty
+                };
+            })
+            .ToList();
+
+        var count = mapped.Count;
+        var avg10 = count > 0 ? Math.Round(mapped.Average(x => x.score10), 2) : 0m;
+        var high10 = count > 0 ? mapped.Max(x => x.score10) : 0m;
+        var trend = count >= 2 ? Math.Round(mapped[0].score10 - mapped[1].score10, 2) : 0m;
+
+        var summary = new
+        {
+            testCount = count,
+            averageScore10 = avg10,
+            highestScore10 = high10,
+            trendDelta10 = trend
+        };
+
+        return (summary, mapped, rewards);
     }
 
     private static async Task<object> BuildStudentTuitionSummaryAsync(
@@ -136,62 +287,307 @@ public static class StudentPortalDashboardService
         IReadOnlyList<StudentClass> studentClasses,
         CancellationToken cancellationToken)
     {
-        var currentPeriod = await context.TuitionPeriods
+        var allPeriods = await context.TuitionPeriods
             .AsNoTracking()
             .Where(p => p.SemesterId == semesterId)
-            .OrderByDescending(p => p.DisplayOrder)
-            .FirstOrDefaultAsync(cancellationToken);
+            .OrderBy(p => p.DisplayOrder)
+            .ToListAsync(cancellationToken);
 
-        decimal totalDueThousands = 0;
-        decimal totalPaidThousands = 0;
+        var duePeriods = ReportDataContextLoader.ResolveDuePeriodsForAging(allPeriods, hasExplicitFilter: false);
+        var currentPeriod = ResolveCurrentDisplayPeriod(allPeriods, duePeriods);
 
+        var enrollments = await context.StudentClassEnrollments
+            .AsNoTracking()
+            .Where(e => e.StudentId == student.Id)
+            .OrderBy(e => e.Id)
+            .ToListAsync(cancellationToken);
+
+        var enrollmentLookup = enrollments
+            .GroupBy(e => (e.StudentId, e.ClassId))
+            .ToDictionary(g => g.Key, g => g.ToList());
+
+        var periodIds = allPeriods.Select(p => p.Id).ToList();
+        var adjustments = periodIds.Count == 0
+            ? []
+            : await context.TuitionAdjustments
+                .AsNoTracking()
+                .Where(a => a.StudentId == student.Id && periodIds.Contains(a.TuitionPeriodId))
+                .ToListAsync(cancellationToken);
+
+        var payments = periodIds.Count == 0
+            ? []
+            : await context.TuitionPayments
+                .AsNoTracking()
+                .Where(p => p.StudentId == student.Id && periodIds.Contains(p.TuitionPeriodId))
+                .ToListAsync(cancellationToken);
+
+        var confirmations = periodIds.Count == 0
+            ? []
+            : await context.TuitionTransferConfirmations
+                .AsNoTracking()
+                .Where(t => t.StudentId == student.Id && periodIds.Contains(t.TuitionPeriodId))
+                .OrderByDescending(t => t.CreatedAt)
+                .Take(15)
+                .ToListAsync(cancellationToken);
+
+        return await AssembleWalletResponseAsync(
+            context,
+            student,
+            allPeriods,
+            duePeriods,
+            currentPeriod,
+            studentClasses,
+            enrollmentLookup,
+            adjustments,
+            payments,
+            confirmations,
+            cancellationToken);
+    }
+
+    private sealed record UnpaidItemDto(
+        int PeriodId,
+        string MonthName,
+        int ClassId,
+        string ClassName,
+        long AmountDueVnd,
+        long DiscountVnd,
+        long AmountPaidVnd,
+        long RemainingVnd);
+
+    private static async Task<object> AssembleWalletResponseAsync(
+        QLStudyDbContext context,
+        Student student,
+        IReadOnlyList<TuitionPeriod> allPeriods,
+        IReadOnlyList<TuitionPeriod> duePeriods,
+        TuitionPeriod? currentPeriod,
+        IReadOnlyList<StudentClass> studentClasses,
+        IReadOnlyDictionary<(int StudentId, int ClassId), List<StudentClassEnrollment>> enrollmentLookup,
+        IReadOnlyList<TuitionAdjustment> adjustments,
+        IReadOnlyList<TuitionPayment> payments,
+        IReadOnlyList<TuitionTransferConfirmation> confirmations,
+        CancellationToken cancellationToken)
+    {
+        var adjMap = adjustments
+            .GroupBy(a => (a.ClassId, a.TuitionPeriodId))
+            .ToDictionary(g => g.Key, g => g.Last());
+
+        var payMap = payments
+            .GroupBy(p => (p.ClassId, p.TuitionPeriodId))
+            .ToDictionary(g => g.Key, g => g.Last());
+
+        var overdueItems = new List<UnpaidItemDto>();
+        foreach (var per in duePeriods)
+        {
+            CollectPeriodUnpaidItems(student, per, studentClasses, enrollmentLookup, adjMap, payMap, overdueItems);
+        }
+
+        long currentDueVnd = 0;
+        long currentPaidVnd = 0;
         if (currentPeriod != null)
         {
-            var adjustments = await context.TuitionAdjustments
-                .AsNoTracking()
-                .Where(a => a.StudentId == student.Id && a.TuitionPeriodId == currentPeriod.Id)
-                .ToListAsync(cancellationToken);
+            CalculateSinglePeriodTotals(
+                student,
+                currentPeriod,
+                studentClasses,
+                enrollmentLookup,
+                adjMap,
+                payMap,
+                out currentDueVnd,
+                out currentPaidVnd);
+        }
 
-            var adjustmentMap = adjustments
-                .GroupBy(a => a.ClassId)
-                .ToDictionary(g => g.Key, g => g.Last());
+        var cumulativeRemainingVnd = overdueItems.Sum(x => x.RemainingVnd);
+        var displayDueVnd = cumulativeRemainingVnd > 0 ? cumulativeRemainingVnd : currentDueVnd;
+        var displayPaidVnd = cumulativeRemainingVnd > 0 ? 0L : currentPaidVnd;
+        var isPaid = cumulativeRemainingVnd <= 0 && (currentDueVnd <= 0 || currentPaidVnd >= currentDueVnd);
+        var monthLabel = currentPeriod?.MonthName ?? "Chưa mở kỳ thu";
 
-            var payments = await context.TuitionPayments
-                .AsNoTracking()
-                .Where(p => p.StudentId == student.Id && p.TuitionPeriodId == currentPeriod.Id)
-                .ToListAsync(cancellationToken);
+        var centerInfo = await LoadCenterPaymentMetadataAsync(context, student.CenterId, cancellationToken);
+        var qrTargetPeriod = overdueItems.Count > 0
+            ? string.Join(" ", overdueItems.Select(i => i.MonthName).Distinct())
+            : monthLabel;
+        var qrUrl = BuildSafePaymentQrUrl(centerInfo, student.Name, qrTargetPeriod, Math.Max(0, cumulativeRemainingVnd));
 
-            var paymentMap = payments
-                .GroupBy(p => p.ClassId)
-                .ToDictionary(g => g.Key, g => g.Sum(x => x.AmountPaid));
+        var periodNameMap = allPeriods.ToDictionary(p => p.Id, p => p.MonthName);
+        var classNameMap = studentClasses.ToDictionary(sc => sc.ClassId, sc => sc.Class!.Name);
 
-            foreach (var sc in studentClasses)
+        var paidReceipts = payments
+            .Where(p => p.AmountPaid > 0)
+            .OrderByDescending(p => p.PaidAt ?? DateTime.MinValue)
+            .ThenByDescending(p => p.TuitionPeriodId)
+            .Select(p => new
             {
-                var standardFee = sc.Class!.TuitionFee;
-                var adjustedFee = adjustmentMap.TryGetValue(sc.ClassId, out var adj)
-                    ? TuitionCalculationService.CalculateAdjustedTuition(
-                        standardFee,
-                        adj.AdjustmentType,
-                        adj.AdjustmentValue)
-                    : standardFee;
+                periodId = p.TuitionPeriodId,
+                monthName = periodNameMap.TryGetValue(p.TuitionPeriodId, out var m) ? m : string.Empty,
+                classId = p.ClassId,
+                className = classNameMap.TryGetValue(p.ClassId, out var c) ? c : $"Lớp #{p.ClassId}",
+                amountPaidVnd = TuitionCalculationService.NormalizeVndAmount(p.AmountPaid),
+                paidAt = p.PaidAt,
+                notes = p.Notes ?? string.Empty
+            })
+            .ToList();
 
-                totalDueThousands += adjustedFee;
-                if (paymentMap.TryGetValue(sc.ClassId, out var paid))
-                {
-                    totalPaidThousands += paid;
-                }
+        var confirmationRows = confirmations
+            .Select(t => new
+            {
+                id = t.Id,
+                periodId = t.TuitionPeriodId,
+                monthName = periodNameMap.TryGetValue(t.TuitionPeriodId, out var m) ? m : string.Empty,
+                classId = t.ClassId,
+                className = t.ClassId.HasValue && classNameMap.TryGetValue(t.ClassId.Value, out var c)
+                    ? c
+                    : "Gộp các lớp trong kỳ",
+                amountVnd = TuitionCalculationService.NormalizeVndAmount(t.AmountThousands),
+                transferNote = t.TransferNote,
+                status = t.Status,
+                reviewNote = t.ReviewNote ?? string.Empty,
+                createdAt = t.CreatedAt,
+                reviewedAt = t.ReviewedAt
+            })
+            .ToList();
+
+        var firstUnpaid = overdueItems.FirstOrDefault();
+
+        return new
+        {
+            monthName = monthLabel,
+            amountDue = displayDueVnd,
+            amountPaid = displayPaidVnd,
+            currentMonthDueVnd = currentDueVnd,
+            currentMonthPaidVnd = currentPaidVnd,
+            cumulativeRemainingVnd,
+            isPaid,
+            overdueItems,
+            paidReceipts,
+            transferConfirmations = confirmationRows,
+            bankTitle = centerInfo?.BankName ?? string.Empty,
+            accountNumber = centerInfo?.BankAccountNumber ?? string.Empty,
+            accountName = centerInfo?.BankAccountName ?? string.Empty,
+            qrUrl,
+            isPayOSConfigured = centerInfo?.IsPayOSConfigured ?? false,
+            studentId = student.Id,
+            periodId = firstUnpaid?.PeriodId ?? currentPeriod?.Id ?? 0,
+            primaryClassId = firstUnpaid?.ClassId
+        };
+    }
+
+    private static TuitionPeriod? ResolveCurrentDisplayPeriod(
+        IReadOnlyList<TuitionPeriod> allPeriods,
+        IReadOnlyList<TuitionPeriod> duePeriods)
+    {
+        if (allPeriods.Count == 0)
+        {
+            return null;
+        }
+
+        var nowVn = DateTime.UtcNow.AddHours(7);
+        var thisMonth = new DateOnly(nowVn.Year, nowVn.Month, 1);
+        var exact = allPeriods.FirstOrDefault(
+            p => AcademicMonthHelper.TryParsePeriodStart(p.MonthName, out var start) && start == thisMonth);
+
+        return exact ?? duePeriods.LastOrDefault() ?? allPeriods[0];
+    }
+
+    private static void CollectPeriodUnpaidItems(
+        Student student,
+        TuitionPeriod period,
+        IReadOnlyList<StudentClass> studentClasses,
+        IReadOnlyDictionary<(int StudentId, int ClassId), List<StudentClassEnrollment>> enrollmentLookup,
+        IReadOnlyDictionary<(int ClassId, int PeriodId), TuitionAdjustment> adjMap,
+        IReadOnlyDictionary<(int ClassId, int PeriodId), TuitionPayment> payMap,
+        ICollection<UnpaidItemDto> target)
+    {
+        foreach (var sc in studentClasses)
+        {
+            var enrollments = enrollmentLookup.TryGetValue((student.Id, sc.ClassId), out var list) ? list : [];
+            var fallbackStart = string.IsNullOrWhiteSpace(sc.StartMonth) ? student.StartMonth : sc.StartMonth;
+            if (!ReportDataContextLoader.IsStudentActiveInPeriod(
+                    period,
+                    sc.Class!.StartDate,
+                    sc.Class.EndDate,
+                    enrollments,
+                    fallbackStart))
+            {
+                continue;
+            }
+
+            var baseFee = sc.Class.TuitionFee;
+            var netFee = adjMap.TryGetValue((sc.ClassId, period.Id), out var adj)
+                ? TuitionCalculationService.CalculateAdjustedTuition(baseFee, adj.AdjustmentType, adj.AdjustmentValue)
+                : baseFee;
+            var paidK = payMap.TryGetValue((sc.ClassId, period.Id), out var pay) ? pay.AmountPaid : 0m;
+
+            var dueVnd = TuitionCalculationService.NormalizeVndAmount(netFee);
+            var discountVnd = TuitionCalculationService.NormalizeVndAmount(Math.Max(0m, baseFee - netFee));
+            var paidVnd = TuitionCalculationService.NormalizeVndAmount(paidK);
+            var remVnd = dueVnd - paidVnd;
+
+            if (remVnd > 0)
+            {
+                target.Add(new UnpaidItemDto(
+                    period.Id,
+                    period.MonthName,
+                    sc.ClassId,
+                    sc.Class.Name,
+                    dueVnd,
+                    discountVnd,
+                    paidVnd,
+                    remVnd));
+            }
+        }
+    }
+
+    private static void CalculateSinglePeriodTotals(
+        Student student,
+        TuitionPeriod period,
+        IReadOnlyList<StudentClass> studentClasses,
+        IReadOnlyDictionary<(int StudentId, int ClassId), List<StudentClassEnrollment>> enrollmentLookup,
+        IReadOnlyDictionary<(int ClassId, int PeriodId), TuitionAdjustment> adjMap,
+        IReadOnlyDictionary<(int ClassId, int PeriodId), TuitionPayment> payMap,
+        out long dueVnd,
+        out long paidVnd)
+    {
+        decimal dueK = 0m;
+        decimal paidK = 0m;
+
+        foreach (var sc in studentClasses)
+        {
+            var enrollments = enrollmentLookup.TryGetValue((student.Id, sc.ClassId), out var list) ? list : [];
+            var fallbackStart = string.IsNullOrWhiteSpace(sc.StartMonth) ? student.StartMonth : sc.StartMonth;
+            if (!ReportDataContextLoader.IsStudentActiveInPeriod(
+                    period,
+                    sc.Class!.StartDate,
+                    sc.Class.EndDate,
+                    enrollments,
+                    fallbackStart))
+            {
+                continue;
+            }
+
+            var baseFee = sc.Class.TuitionFee;
+            var netFee = adjMap.TryGetValue((sc.ClassId, period.Id), out var adj)
+                ? TuitionCalculationService.CalculateAdjustedTuition(baseFee, adj.AdjustmentType, adj.AdjustmentValue)
+                : baseFee;
+
+            dueK += netFee;
+            if (payMap.TryGetValue((sc.ClassId, period.Id), out var pay))
+            {
+                paidK += pay.AmountPaid;
             }
         }
 
-        var fullDueVnd = TuitionCalculationService.NormalizeVndAmount(totalDueThousands);
-        var fullPaidVnd = TuitionCalculationService.NormalizeVndAmount(totalPaidThousands);
-        var isPaid = fullDueVnd <= 0 || fullPaidVnd >= fullDueVnd;
-        var monthLabel = currentPeriod?.MonthName ?? "Chưa mở kỳ thu";
+        dueVnd = TuitionCalculationService.NormalizeVndAmount(dueK);
+        paidVnd = TuitionCalculationService.NormalizeVndAmount(paidK);
+    }
 
-        // Project ONLY payment metadata; never pull LogoUrl or plaintext PayOS secrets into memory
-        var centerInfo = await context.Centers
+    private static async Task<CenterPaymentProjection?> LoadCenterPaymentMetadataAsync(
+        QLStudyDbContext context,
+        int centerId,
+        CancellationToken cancellationToken) =>
+        await context.Centers
+            .IgnoreQueryFilters()
             .AsNoTracking()
-            .Where(c => c.Id == student.CenterId)
+            .Where(c => c.Id == centerId)
             .Select(c => new CenterPaymentProjection(
                 c.BankName,
                 c.BankAccountNumber,
@@ -202,26 +598,81 @@ public static class StudentPortalDashboardService
                 && !string.IsNullOrWhiteSpace(c.PayOSChecksumKey)))
             .FirstOrDefaultAsync(cancellationToken);
 
-        var qrUrl = BuildSafePaymentQrUrl(
-            centerInfo,
-            student.Name,
-            monthLabel,
-            Math.Max(0, fullDueVnd - fullPaidVnd));
-
-        return new
+    private static async Task<object> LoadRecentLessonLogsAsync(
+        QLStudyDbContext context,
+        List<int> classIds,
+        CancellationToken cancellationToken)
+    {
+        if (classIds.Count == 0)
         {
-            monthName = monthLabel,
-            amountDue = fullDueVnd,
-            amountPaid = fullPaidVnd,
-            isPaid,
-            bankTitle = centerInfo?.BankName ?? string.Empty,
-            accountNumber = centerInfo?.BankAccountNumber ?? string.Empty,
-            accountName = centerInfo?.BankAccountName ?? string.Empty,
-            qrUrl,
-            isPayOSConfigured = centerInfo?.IsPayOSConfigured ?? false,
-            studentId = student.Id,
-            periodId = currentPeriod?.Id ?? 0
-        };
+            return Array.Empty<object>();
+        }
+
+        var classes = await context.Classes
+            .AsNoTracking()
+            .Where(c => classIds.Contains(c.Id))
+            .Select(c => new { c.Id, c.Name })
+            .ToDictionaryAsync(c => c.Id, c => c.Name, cancellationToken);
+
+        var logs = await context.ClassLessonLogs
+            .AsNoTracking()
+            .Where(l => classIds.Contains(l.ClassId))
+            .OrderByDescending(l => l.SessionDate)
+            .ThenByDescending(l => l.UpdatedAt)
+            .Take(30)
+            .ToListAsync(cancellationToken);
+
+        return logs
+            .Select(l => new
+            {
+                id = l.Id,
+                classId = l.ClassId,
+                className = classes.TryGetValue(l.ClassId, out var cName) ? cName : $"Lớp #{l.ClassId}",
+                date = l.SessionDate.ToString(AuthConstants.IsoDateFormat),
+                topic = l.Topic,
+                homework = l.Homework,
+                materialUrl = l.MaterialUrl ?? string.Empty,
+                updatedByName = l.UpdatedByName
+            })
+            .ToList();
+    }
+
+    private static async Task<object> LoadStudentLeaveRequestsAsync(
+        QLStudyDbContext context,
+        int studentId,
+        List<int> classIds,
+        CancellationToken cancellationToken)
+    {
+        var classes = classIds.Count == 0
+            ? new Dictionary<int, string>()
+            : await context.Classes
+                .AsNoTracking()
+                .Where(c => classIds.Contains(c.Id))
+                .Select(c => new { c.Id, c.Name })
+                .ToDictionaryAsync(c => c.Id, c => c.Name, cancellationToken);
+
+        var list = await context.LeaveRequests
+            .AsNoTracking()
+            .Where(r => r.StudentId == studentId)
+            .OrderByDescending(r => r.LeaveDate)
+            .ThenByDescending(r => r.CreatedAt)
+            .Take(25)
+            .ToListAsync(cancellationToken);
+
+        return list
+            .Select(r => new
+            {
+                id = r.Id,
+                classId = r.ClassId,
+                className = classes.TryGetValue(r.ClassId, out var cName) ? cName : $"Lớp #{r.ClassId}",
+                leaveDate = r.LeaveDate.ToString(AuthConstants.IsoDateFormat),
+                reason = r.Reason,
+                status = r.Status,
+                reviewedByName = r.ReviewedByName ?? string.Empty,
+                reviewNote = r.ReviewNote ?? string.Empty,
+                createdAt = r.CreatedAt
+            })
+            .ToList();
     }
 
     private static string? BuildSafePaymentQrUrl(
@@ -235,25 +686,19 @@ public static class StudentPortalDashboardService
             return null;
         }
 
-        if (!string.IsNullOrWhiteSpace(center.PaymentQrCode))
+        if (!string.IsNullOrWhiteSpace(center.BankAccountNumber) && !string.IsNullOrWhiteSpace(center.BankName))
         {
-            return center.PaymentQrCode;
+            var bankCode = ResolveVietQrBankCode(center.BankName);
+            if (bankCode != null)
+            {
+                var info = Uri.EscapeDataString($"QLSTUDY {studentName} HP {monthLabel}");
+                var escapedAccount = Uri.EscapeDataString(center.BankAccountNumber.Trim());
+                return $"https://img.vietqr.io/image/{bankCode}-{escapedAccount}-compact2.png"
+                    + $"?amount={remainingVnd}&addInfo={info}";
+            }
         }
 
-        if (string.IsNullOrWhiteSpace(center.BankAccountNumber) || string.IsNullOrWhiteSpace(center.BankName))
-        {
-            return null;
-        }
-
-        var bankCode = ResolveVietQrBankCode(center.BankName);
-        if (bankCode == null)
-        {
-            return null;
-        }
-
-        var info = Uri.EscapeDataString($"QLSTUDY {studentName} HP {monthLabel}");
-        var escapedAccount = Uri.EscapeDataString(center.BankAccountNumber.Trim());
-        return $"https://img.vietqr.io/image/{bankCode}/{escapedAccount}/compact.png?amount={remainingVnd}&addInfo={info}";
+        return !string.IsNullOrWhiteSpace(center.PaymentQrCode) ? center.PaymentQrCode : null;
     }
 
     private static string? ResolveVietQrBankCode(string bankName)
@@ -261,16 +706,22 @@ public static class StudentPortalDashboardService
         var lower = bankName.ToLowerInvariant();
         return lower switch
         {
-            _ when lower.Contains("vietcombank") || lower.Contains("vcb") => "vietcombank",
-            _ when lower.Contains("techcombank") || lower.Contains("tcb") => "techcombank",
-            _ when lower.Contains("mbbank") || lower.Contains("mb") => "mb",
-            _ when lower.Contains("vietinbank") || lower.Contains("ctg") => "vietinbank",
-            _ when lower.Contains("acb") => "acb",
-            _ when lower.Contains("tpbank") => "tpbank",
-            _ when lower.Contains("vpbank") => "vpbank",
-            _ when lower.Contains("sacombank") => "sacombank",
-            _ when lower.Contains("agribank") => "agribank",
-            _ when lower.Contains("bidv") => "bidv",
+            _ when lower.Contains("vietcombank") || lower.Contains("vcb") => "VCB",
+            _ when lower.Contains("techcombank") || lower.Contains("tcb") => "TCB",
+            _ when lower.Contains("mbbank") || lower.Contains("mb") => "MB",
+            _ when lower.Contains("vietinbank") || lower.Contains("ctg") || lower.Contains("icb") => "ICB",
+            _ when lower.Contains("acb") => "ACB",
+            _ when lower.Contains("tpbank") || lower.Contains("tpb") => "TPB",
+            _ when lower.Contains("vpbank") || lower.Contains("vpb") => "VPB",
+            _ when lower.Contains("sacombank") || lower.Contains("stb") => "STB",
+            _ when lower.Contains("agribank") || lower.Contains("vba") => "VBA",
+            _ when lower.Contains("bidv") => "BIDV",
+            _ when lower.Contains("vib") => "VIB",
+            _ when lower.Contains("hdbank") || lower.Contains("hdb") => "HDB",
+            _ when lower.Contains("msb") => "MSB",
+            _ when lower.Contains("ocb") => "OCB",
+            _ when lower.Contains("shb") => "SHB",
+            _ when lower.Contains("lpbank") || lower.Contains("lpb") => "LPB",
             _ => null
         };
     }
@@ -330,20 +781,44 @@ public static class StudentPortalDashboardService
             .ToListAsync(cancellationToken);
     }
 
-    private static object BuildEmptyDashboardResponse(string studentName) =>
+    private static decimal Normalize10(decimal score, decimal maxScore) =>
+        maxScore > 0m ? Math.Round(score / maxScore * 10m, 2) : 0m;
+
+    private static object BuildEmptyDashboardResponse(int studentId, string studentName) =>
         new
         {
+            studentId,
             studentName,
+            semesterId = 0,
+            semesterName = string.Empty,
+            enrolledClasses = Array.Empty<object>(),
             schedules = Array.Empty<object>(),
-            tuition = new { monthName = "N/A", amountDue = 0, amountPaid = 0, isPaid = true },
+            tuition = new
+            {
+                monthName = "N/A",
+                amountDue = 0,
+                amountPaid = 0,
+                cumulativeRemainingVnd = 0,
+                isPaid = true,
+                overdueItems = Array.Empty<object>(),
+                paidReceipts = Array.Empty<object>(),
+                transferConfirmations = Array.Empty<object>()
+            },
             attendance = new
             {
                 attendanceRate = 100,
                 attendanceStatus = "N/A",
                 presentCount = 0,
                 lateCount = 0,
-                absentCount = 0
+                absentCount = 0,
+                totalSessions = 0
             },
+            attendanceHistory = Array.Empty<object>(),
+            academicSummary = new { testCount = 0, averageScore10 = 0m, highestScore10 = 0m, trendDelta10 = 0m },
+            scores = Array.Empty<object>(),
+            rewards = Array.Empty<object>(),
+            lessonLogs = Array.Empty<object>(),
+            leaveRequests = Array.Empty<object>(),
             penalties = Array.Empty<object>(),
             announcements = Array.Empty<object>()
         };

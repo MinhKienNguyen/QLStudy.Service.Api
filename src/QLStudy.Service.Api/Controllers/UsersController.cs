@@ -9,6 +9,7 @@ using QLStudy.Infrastructure.Data;
 using QLStudy.Infrastructure.Identity;
 using QLStudy.Service.Api.Authentication;
 using QLStudy.Service.Api.Services.Security;
+using QLStudy.Service.Api.Services.Users;
 
 namespace QLStudy.API.Controllers;
 
@@ -590,5 +591,50 @@ public class UsersController : BaseApiController
         {
             await Context.SaveChangesAsync(cancellationToken);
         }
+    }
+
+    [HttpPost("auto-provision-family")]
+    public async Task<IActionResult> AutoProvisionFamilyAccounts(
+        [FromBody] FamilyAccountProvisioningService.AutoProvisionRequest request,
+        CancellationToken cancellationToken)
+    {
+        var userCtx = GetCurrentUserContext();
+        if (userCtx == null)
+        {
+            return Unauthorized();
+        }
+
+        if (!request.CreateParents && !request.CreateStudents)
+        {
+            return BadRequest(new
+            {
+                message = "Vui lòng chọn tạo ít nhất một loại tài khoản (Phụ huynh hoặc Học sinh)."
+            });
+        }
+
+        if (string.Equals(request.PasswordMode, "Fixed", StringComparison.OrdinalIgnoreCase)
+            && (string.IsNullOrWhiteSpace(request.FixedPassword)
+                || request.FixedPassword.Trim().Length < AuthConstants.MinPasswordLength))
+        {
+            return BadRequest(new
+            {
+                message = $"Mật khẩu mặc định cố định phải có ít nhất {AuthConstants.MinPasswordLength} ký tự."
+            });
+        }
+
+        var result = await FamilyAccountProvisioningService.ProvisionAsync(
+            Context,
+            userCtx.CenterId,
+            request,
+            cancellationToken);
+
+        _auditService.Enqueue(new AuditEventPayload(
+            SecurityAuditEvents.FamilyAccountsProvisioned,
+            "Chạy tiện ích khởi tạo hàng loạt tài khoản Phụ huynh / Học sinh từ danh sách SĐT hồ sơ.",
+            AuditSeverities.Info,
+            $"Center#{userCtx.CenterId}"));
+
+        await Context.SaveChangesAsync(cancellationToken);
+        return Ok(result);
     }
 }

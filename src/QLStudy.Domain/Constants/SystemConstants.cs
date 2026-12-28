@@ -25,8 +25,22 @@ public static class EntityStatuses
     public const string Paused = "Paused";
     public const string Stopped = "Stopped";
     public const string Pending = "Pending";
+    public const string Approved = "Approved";
+    public const string Rejected = "Rejected";
     public const string Paid = "Paid";
     public const string Cancelled = "Cancelled";
+}
+
+public static class AdmissionStatuses
+{
+    public const string New = "New";
+    public const string TrialScheduled = "TrialScheduled";
+    public const string TrialCompleted = "TrialCompleted";
+    public const string Converted = "Converted";
+    public const string Dropped = "Dropped";
+
+    public static bool IsValid(string? status) =>
+        status is New or TrialScheduled or TrialCompleted or Converted or Dropped;
 }
 
 public static class AdjustmentTypes
@@ -64,6 +78,8 @@ public static class ScreenKeys
     public const string Subjects = "subjects";
     public const string Accounts = "accounts";
     public const string PaymentConfig = "payment-config";
+    public const string Admissions = "admissions";
+    public const string FormulaLibrary = "formula-library";
 
     public static readonly string[] All =
     [
@@ -78,7 +94,9 @@ public static class ScreenKeys
         Reports,
         Subjects,
         Accounts,
-        PaymentConfig
+        PaymentConfig,
+        Admissions,
+        FormulaLibrary
     ];
 
     public static readonly string[] DefaultTeacherAllowed =
@@ -91,7 +109,8 @@ public static class ScreenKeys
         Attendance,
         Penalties,
         Announcements,
-        Reports
+        Reports,
+        FormulaLibrary
     ];
 }
 
@@ -160,6 +179,9 @@ public static class SecurityAuditEvents
     public const string ItAdminCreated = "IT_ADMIN_CREATED";
     public const string ItAdminUpdated = "IT_ADMIN_UPDATED";
     public const string CenterManagerManaged = "CENTER_MANAGER_MANAGED";
+    public const string FamilyAccountsProvisioned = "FAMILY_ACCOUNTS_PROVISIONED";
+    public const string TransferConfirmationReviewed = "TRANSFER_CONFIRMATION_REVIEWED";
+    public const string AdmissionLeadConverted = "ADMISSION_LEAD_CONVERTED";
 }
 
 public static class UiTemplateDefaults

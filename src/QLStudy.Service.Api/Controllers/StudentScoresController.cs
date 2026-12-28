@@ -28,6 +28,18 @@ public class StudentScoresController : BaseApiController
         decimal MaxScore,
         string? Note);
 
+    public sealed record BatchScoreItemDto(
+        int StudentId,
+        decimal? Score,
+        string? Note);
+
+    public sealed record BatchClassScoreDto(
+        int ClassId,
+        string Date,
+        string TestName,
+        decimal MaxScore,
+        List<BatchScoreItemDto> Items);
+
     [HttpGet]
     public async Task<IActionResult> GetScores(int studentId, CancellationToken cancellationToken)
     {
@@ -56,7 +68,9 @@ public class StudentScoresController : BaseApiController
 
             var sharesClass = await Context.StudentClasses
                 .AsNoTracking()
-                .AnyAsync(sc => sc.StudentId == studentId && accessibleClassIds.Contains(sc.ClassId), cancellationToken);
+                .AnyAsync(
+                    sc => sc.StudentId == studentId && accessibleClassIds.Contains(sc.ClassId),
+                    cancellationToken);
 
             if (!sharesClass)
             {
@@ -87,6 +101,204 @@ public class StudentScoresController : BaseApiController
     }
 
     [RequireScreenPermission(ScreenKeys.Students)]
+    [HttpGet("class-sheet")]
+    public async Task<IActionResult> GetClassScoreSheet(
+        [FromQuery] int classId,
+        [FromQuery] string? testName = null,
+        [FromQuery] string? date = null,
+        CancellationToken cancellationToken = default)
+    {
+        var user = await GetCurrentUserAsync();
+        if (user == null)
+        {
+            return Unauthorized();
+        }
+
+        if (!await CanStaffAccessClassAsync(user, classId, cancellationToken))
+        {
+            return Forbid();
+        }
+
+        var studentLinks = await Context.StudentClasses
+            .AsNoTracking()
+            .Include(sc => sc.Student)
+            .Where(sc => sc.ClassId == classId && sc.Student != null)
+            .OrderBy(sc => sc.Student!.Name)
+            .ToListAsync(cancellationToken);
+
+        var recentRaw = await Context.StudentScores
+            .AsNoTracking()
+            .Where(s => s.ClassId == classId)
+            .OrderByDescending(s => s.Date)
+            .ThenByDescending(s => s.Id)
+            .ToListAsync(cancellationToken);
+
+        var recentTests = recentRaw
+            .GroupBy(s => (s.TestName, Day: s.Date.ToString(AuthConstants.IsoDateFormat), s.MaxScore))
+            .Take(12)
+            .Select(g => new
+            {
+                testName = g.Key.TestName,
+                date = g.Key.Day,
+                maxScore = g.Key.MaxScore,
+                gradedCount = g.Count(),
+                averageScore10 = Math.Round(
+                    g.Average(x => x.MaxScore > 0 ? x.Score / x.MaxScore * 10m : 0m),
+                    2)
+            })
+            .ToList();
+
+        var cleanTest = testName?.Trim() ?? string.Empty;
+        var hasDate = TryResolveUtcDate(date, out var targetDate);
+        var matchedMap = new Dictionary<int, StudentScore>();
+        if (cleanTest.Length > 0)
+        {
+            foreach (var row in recentRaw)
+            {
+                var sameTest = string.Equals(row.TestName, cleanTest, StringComparison.OrdinalIgnoreCase);
+                var sameDate = !hasDate || row.Date.Date == targetDate.Date;
+                if (sameTest && sameDate && !matchedMap.ContainsKey(row.StudentId))
+                {
+                    matchedMap[row.StudentId] = row;
+                }
+            }
+        }
+
+        var rows = studentLinks
+            .Select(sc =>
+            {
+                matchedMap.TryGetValue(sc.StudentId, out var found);
+                return new
+                {
+                    studentId = sc.StudentId,
+                    studentName = sc.Student!.Name,
+                    phoneNumber = sc.Student.PhoneNumber ?? string.Empty,
+                    scoreId = found?.Id,
+                    score = found?.Score,
+                    note = found?.Note ?? string.Empty
+                };
+            })
+            .ToList();
+
+        return Ok(new
+        {
+            classId,
+            students = rows,
+            recentTests
+        });
+    }
+
+    [RequireScreenPermission(ScreenKeys.Students)]
+    [HttpPost("batch")]
+    public async Task<IActionResult> SaveBatchClassScores(
+        [FromBody] BatchClassScoreDto dto,
+        CancellationToken cancellationToken)
+    {
+        var user = await GetCurrentUserAsync();
+        if (user == null)
+        {
+            return Unauthorized();
+        }
+
+        if (!await CanStaffAccessClassAsync(user, dto.ClassId, cancellationToken))
+        {
+            return Forbid();
+        }
+
+        if (!TryResolveUtcDate(dto.Date, out var parsedDate))
+        {
+            return BadRequest(new { message = "Ngày kiểm tra không hợp lệ." });
+        }
+
+        var cleanTestName = dto.TestName?.Trim() ?? string.Empty;
+        if (cleanTestName.Length == 0)
+        {
+            return BadRequest(new { message = "Vui lòng nhập tên bài kiểm tra." });
+        }
+
+        if (dto.MaxScore <= 0 || dto.MaxScore > 1000)
+        {
+            return BadRequest(new { message = "Thang điểm tối đa không hợp lệ." });
+        }
+
+        var enrolledIds = (await Context.StudentClasses
+            .AsNoTracking()
+            .Where(sc => sc.ClassId == dto.ClassId)
+            .Select(sc => sc.StudentId)
+            .ToListAsync(cancellationToken)).ToHashSet();
+
+        var nextDay = parsedDate.AddDays(1);
+        var existingRows = await Context.StudentScores
+            .Where(s => s.ClassId == dto.ClassId && s.Date >= parsedDate && s.Date < nextDay)
+            .ToListAsync(cancellationToken);
+
+        var existingByStudent = existingRows
+            .Where(s => string.Equals(s.TestName, cleanTestName, StringComparison.OrdinalIgnoreCase))
+            .GroupBy(s => s.StudentId)
+            .ToDictionary(g => g.Key, g => g.First());
+
+        var savedCount = 0;
+        var normalizedList = new List<decimal>();
+
+        foreach (var item in dto.Items ?? [])
+        {
+            if (!enrolledIds.Contains(item.StudentId) || !item.Score.HasValue)
+            {
+                continue;
+            }
+
+            if (item.Score.Value < 0 || item.Score.Value > dto.MaxScore)
+            {
+                return BadRequest(new
+                {
+                    message = $"Điểm nhập ({item.Score.Value}) phải nằm trong khoảng 0 đến {dto.MaxScore}."
+                });
+            }
+
+            var cleanNote = item.Note?.Trim() ?? string.Empty;
+            if (existingByStudent.TryGetValue(item.StudentId, out var existing))
+            {
+                existing.TestName = cleanTestName;
+                existing.Score = item.Score.Value;
+                existing.MaxScore = dto.MaxScore;
+                existing.Note = cleanNote;
+            }
+            else
+            {
+                Context.StudentScores.Add(new StudentScore
+                {
+                    StudentId = item.StudentId,
+                    ClassId = dto.ClassId,
+                    Date = parsedDate,
+                    TestName = cleanTestName,
+                    Score = item.Score.Value,
+                    MaxScore = dto.MaxScore,
+                    Note = cleanNote,
+                    CreatedAt = DateTime.UtcNow
+                });
+            }
+
+            savedCount++;
+            normalizedList.Add(Math.Round(item.Score.Value / dto.MaxScore * 10m, 2));
+        }
+
+        if (savedCount == 0)
+        {
+            return BadRequest(new { message = "Vui lòng nhập điểm cho ít nhất một học sinh trước khi lưu." });
+        }
+
+        await Context.SaveChangesAsync(cancellationToken);
+        var avg10 = Math.Round(normalizedList.Average(), 2);
+
+        return Ok(new
+        {
+            savedCount,
+            averageScore10 = avg10,
+            message = $"Đã lưu điểm bài '{cleanTestName}' cho {savedCount} học sinh (Điểm TB lớp: {avg10:0.00}/10)."
+        });
+    }
+
+    [RequireScreenPermission(ScreenKeys.Students)]
     [HttpPost]
     public async Task<IActionResult> CreateScore(
         [FromBody] StudentScoreDto dto,
@@ -103,8 +315,7 @@ public class StudentScoresController : BaseApiController
             return Forbid();
         }
 
-        if (!AcademicMonthHelper.TryParseIsoDate(dto.Date, out var parsedDate)
-            && !TryParseFlexibleUtcDate(dto.Date, out parsedDate))
+        if (!TryResolveUtcDate(dto.Date, out var parsedDate))
         {
             return BadRequest(new { message = "Ngày kiểm tra không hợp lệ." });
         }
@@ -164,8 +375,13 @@ public class StudentScoresController : BaseApiController
         return NoContent();
     }
 
-    private static bool TryParseFlexibleUtcDate(string? raw, out DateTime utcDate)
+    private static bool TryResolveUtcDate(string? raw, out DateTime utcDate)
     {
+        if (AcademicMonthHelper.TryParseIsoDate(raw, out utcDate))
+        {
+            return true;
+        }
+
         utcDate = default;
         if (string.IsNullOrWhiteSpace(raw) || !DateTime.TryParse(raw, out var parsed))
         {

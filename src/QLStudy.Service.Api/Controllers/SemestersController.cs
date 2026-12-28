@@ -237,7 +237,8 @@ public class SemestersController : BaseApiController
                     {
                         classId = s.ClassId,
                         className = s.Class!.Name,
-                        teacherName = s.Class.Teacher?.FullName
+                        teacherName = s.Class.Teacher?.FullName,
+                        room = s.Room
                     })
                     .ToList();
             }

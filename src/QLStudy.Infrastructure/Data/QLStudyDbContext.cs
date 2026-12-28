@@ -51,6 +51,12 @@ public class QLStudyDbContext : DbContext
     public DbSet<PayOSTransaction> PayOSTransactions => Set<PayOSTransaction>();
     public DbSet<UserSession> UserSessions => Set<UserSession>();
     public DbSet<SecurityAuditLog> SecurityAuditLogs => Set<SecurityAuditLog>();
+    public DbSet<LeaveRequest> LeaveRequests => Set<LeaveRequest>();
+    public DbSet<ClassLessonLog> ClassLessonLogs => Set<ClassLessonLog>();
+    public DbSet<TuitionTransferConfirmation> TuitionTransferConfirmations => Set<TuitionTransferConfirmation>();
+    public DbSet<AdmissionLead> AdmissionLeads => Set<AdmissionLead>();
+    public DbSet<StudyCard> StudyCards => Set<StudyCard>();
+    public DbSet<StudyCardAttempt> StudyCardAttempts => Set<StudyCardAttempt>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -94,6 +100,12 @@ public class QLStudyDbContext : DbContext
         ConfigureTenant<PayOSTransaction>(modelBuilder);
         ConfigureTenant<UserSession>(modelBuilder);
         ConfigureTenant<SecurityAuditLog>(modelBuilder);
+        ConfigureTenant<LeaveRequest>(modelBuilder);
+        ConfigureTenant<ClassLessonLog>(modelBuilder);
+        ConfigureTenant<TuitionTransferConfirmation>(modelBuilder);
+        ConfigureTenant<AdmissionLead>(modelBuilder);
+        ConfigureTenant<StudyCard>(modelBuilder);
+        ConfigureTenant<StudyCardAttempt>(modelBuilder);
 
         modelBuilder.Entity<UserSession>()
             .HasOne(s => s.User)

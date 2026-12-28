@@ -98,7 +98,8 @@ public sealed class SecurityEnforcementMiddleware
         }
 
         if (path.StartsWith("/api/auth/", StringComparison.OrdinalIgnoreCase)
-            || path.StartsWith("/api/centers/branding", StringComparison.OrdinalIgnoreCase))
+            || path.StartsWith("/api/centers/branding", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("/api/study-cards/public/", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }

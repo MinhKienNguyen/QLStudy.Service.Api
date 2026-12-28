@@ -6,6 +6,7 @@ using QLStudy.Domain.Entities;
 using QLStudy.Domain.Services;
 using QLStudy.Infrastructure.Data;
 using QLStudy.Service.Api.Authentication;
+using QLStudy.Service.Api.Services.Classes;
 
 namespace QLStudy.API.Controllers;
 
@@ -51,6 +52,29 @@ public class ClassesController : BaseApiController
         return await query
             .OrderBy(c => c.Name)
             .ToListAsync();
+    }
+
+    [HttpGet("schedule-conflicts")]
+    public async Task<IActionResult> GetScheduleConflicts(
+        [FromQuery] int semesterId,
+        CancellationToken cancellationToken)
+    {
+        var user = await GetCurrentUserAsync();
+        if (user == null)
+        {
+            return Unauthorized();
+        }
+
+        if (!IsStaffUser(user))
+        {
+            return Forbid();
+        }
+
+        var result = await ScheduleConflictService.ScanSemesterConflictsAsync(
+            Context,
+            semesterId,
+            cancellationToken);
+        return Ok(result);
     }
 
     [HttpGet("{id:int}")]
@@ -228,7 +252,10 @@ public class ClassesController : BaseApiController
             return NotFound();
         }
 
-        var scheduleError = ValidateScheduleConflicts(cls, newSchedules);
+        var scheduleError = await ScheduleConflictService.ValidateClassScheduleSaveAsync(
+            Context,
+            cls,
+            newSchedules);
         if (scheduleError != null)
         {
             return BadRequest(new { message = scheduleError });
@@ -242,7 +269,8 @@ public class ClassesController : BaseApiController
             {
                 ClassId = classId,
                 DayOfWeek = sched.DayOfWeek.Trim(),
-                TimeSlot = sched.TimeSlot.Trim()
+                TimeSlot = sched.TimeSlot.Trim(),
+                Room = string.IsNullOrWhiteSpace(sched.Room) ? null : sched.Room.Trim()
             });
         }
 
@@ -315,52 +343,5 @@ public class ClassesController : BaseApiController
         }
 
         return null;
-    }
-
-    private static string? ValidateScheduleConflicts(Class cls, IReadOnlyList<ClassSchedule> newSchedules)
-    {
-        if (cls.TeacherId == null)
-        {
-            return "Lớp chưa được gán giáo viên phụ trách.";
-        }
-
-        var parsedSlots = new List<(string Day, TimeOnly Start, TimeOnly End)>(newSchedules.Count);
-        foreach (var item in newSchedules)
-        {
-            if (!TryParseTimeSlot(item.TimeSlot, out var start, out var end))
-            {
-                return "Giờ học phải có định dạng HH:mm-HH:mm.";
-            }
-
-            if (start >= end)
-            {
-                return "Giờ kết thúc phải lớn hơn giờ bắt đầu.";
-            }
-
-            if (parsedSlots.Any(existing =>
-                    existing.Day == item.DayOfWeek && existing.Start < end && start < existing.End))
-            {
-                return $"Các ca học mới bị trùng giờ vào {item.DayOfWeek}.";
-            }
-
-            parsedSlots.Add((item.DayOfWeek, start, end));
-        }
-
-        return null;
-    }
-
-    private static bool TryParseTimeSlot(string? timeSlot, out TimeOnly start, out TimeOnly end)
-    {
-        start = default;
-        end = default;
-        if (string.IsNullOrWhiteSpace(timeSlot))
-        {
-            return false;
-        }
-
-        var parts = timeSlot.Split('-', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-        return parts.Length == 2
-            && TimeOnly.TryParse(parts[0], out start)
-            && TimeOnly.TryParse(parts[1], out end);
     }
 }

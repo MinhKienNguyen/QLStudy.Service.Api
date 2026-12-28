@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
 using QLStudy.Domain.Constants;
 using QLStudy.Domain.Entities;
 
@@ -16,6 +17,7 @@ public static class DbInitializer
         SeedScreenPermissions(context);
         SeedPenaltyRules(context);
         BackfillClassSubjectsAndTuition(context);
+        MathStudyCardSeedPack.SeedForAllCentersIfMissing(context);
     }
 
     private static void SeedSubjects(QLStudyDbContext context)
@@ -96,37 +98,55 @@ public static class DbInitializer
 
     private static void SeedScreenPermissions(QLStudyDbContext context)
     {
+        var centerIds = context.Centers
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Select(c => c.Id)
+            .ToList();
+
+        if (centerIds.Count == 0)
+        {
+            centerIds.Add(1);
+        }
+
         var existingKeys = context.ScreenPermissions
-            .Select(p => new { p.Role, p.ScreenKey })
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Select(p => new { p.CenterId, p.Role, p.ScreenKey })
             .ToList()
-            .Select(p => $"{p.Role}:{p.ScreenKey}")
+            .Select(p => $"{p.CenterId}:{p.Role}:{p.ScreenKey}")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         var teacherDefaults = ScreenKeys.DefaultTeacherAllowed.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var added = false;
 
-        foreach (var screenKey in ScreenKeys.All)
+        foreach (var centerId in centerIds)
         {
-            if (!existingKeys.Contains($"{UserRoles.Manager}:{screenKey}"))
+            foreach (var screenKey in ScreenKeys.All)
             {
-                context.ScreenPermissions.Add(new ScreenPermission
+                if (!existingKeys.Contains($"{centerId}:{UserRoles.Manager}:{screenKey}"))
                 {
-                    Role = UserRoles.Manager,
-                    ScreenKey = screenKey,
-                    IsAllowed = true
-                });
-                added = true;
-            }
+                    context.ScreenPermissions.Add(new ScreenPermission
+                    {
+                        CenterId = centerId,
+                        Role = UserRoles.Manager,
+                        ScreenKey = screenKey,
+                        IsAllowed = true
+                    });
+                    added = true;
+                }
 
-            if (!existingKeys.Contains($"{UserRoles.Teacher}:{screenKey}"))
-            {
-                context.ScreenPermissions.Add(new ScreenPermission
+                if (!existingKeys.Contains($"{centerId}:{UserRoles.Teacher}:{screenKey}"))
                 {
-                    Role = UserRoles.Teacher,
-                    ScreenKey = screenKey,
-                    IsAllowed = teacherDefaults.Contains(screenKey)
-                });
-                added = true;
+                    context.ScreenPermissions.Add(new ScreenPermission
+                    {
+                        CenterId = centerId,
+                        Role = UserRoles.Teacher,
+                        ScreenKey = screenKey,
+                        IsAllowed = teacherDefaults.Contains(screenKey)
+                    });
+                    added = true;
+                }
             }
         }
 

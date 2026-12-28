@@ -228,6 +228,7 @@ public static class CenterProvisioningService
         context.TuitionPeriods.AddRange(periods);
 
         SeedDefaultCatalogsForCenter(context, center.Id);
+        MathStudyCardSeedPack.QueueTemplatesForNewCenter(context, center.Id, center.Code);
 
         User? managerUser = null;
         if (req.CreateManagerAccount)
